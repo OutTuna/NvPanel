@@ -87,12 +87,27 @@ pub struct Output {
     pub gdi: String,
     pub name: String,
     pub path: String,
+    pub link: i32,
+}
+
+fn text(w: &[u16]) -> String {
+    String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
+}
+
+fn target_info(p: &DISPLAYCONFIG_PATH_INFO) -> Option<DISPLAYCONFIG_TARGET_DEVICE_NAME> {
+    let mut t = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    t.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    t.header.size = size_of_val(&t) as u32;
+    t.header.adapterId = p.targetInfo.adapterId;
+    t.header.id = p.targetInfo.id;
+    (unsafe { DisplayConfigGetDeviceInfo(&mut t.header) } == 0).then_some(t)
+}
+
+pub fn target_name(p: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    target_info(p).map(|t| text(&t.monitorFriendlyDeviceName))
 }
 
 pub fn outputs() -> Vec<Output> {
-    let text = |w: &[u16]| {
-        String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
-    };
     let mut out = Vec::new();
     unsafe {
         let (mut np, mut nm) = (0u32, 0u32);
@@ -118,40 +133,31 @@ pub fn outputs() -> Vec<Output> {
             s.header.size = size_of_val(&s) as u32;
             s.header.adapterId = p.sourceInfo.adapterId;
             s.header.id = p.sourceInfo.id;
-            let mut t: DISPLAYCONFIG_TARGET_DEVICE_NAME = std::mem::zeroed();
-            t.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-            t.header.size = size_of_val(&t) as u32;
-            t.header.adapterId = p.targetInfo.adapterId;
-            t.header.id = p.targetInfo.id;
-            if DisplayConfigGetDeviceInfo(&mut s.header) == 0 && DisplayConfigGetDeviceInfo(&mut t.header) == 0 {
+            if DisplayConfigGetDeviceInfo(&mut s.header) == 0
+                && let Some(t) = target_info(p)
+            {
                 let gdi = text(&s.viewGdiDeviceName);
                 let short = gdi.trim_start_matches("\\\\.\\").to_string();
                 let friendly = text(&t.monitorFriendlyDeviceName);
                 let name = if friendly.is_empty() { short } else { format!("{friendly} ({short})") };
-                out.push(Output { gdi, name, path: text(&t.monitorDevicePath) });
+                out.push(Output { gdi, name, path: text(&t.monitorDevicePath), link: t.outputTechnology });
             }
         }
     }
     out
 }
 
+pub fn display_id(gdi: &str) -> Res<u32> {
+    initialize()?;
+    let c = std::ffi::CString::new(gdi).unwrap_or_default();
+    let mut id = 0u32;
+    nvcall!(0xAE457190, "GetDisplayIdByDisplayName", (*const i8, *mut u32), c.as_ptr().cast(), &mut id)?;
+    Ok(id)
+}
+
 pub fn monitors() -> Res<Vec<Monitor>> {
     let cfg = Config::load()?;
-    let mut names = Vec::new();
-    for Output { gdi, name, .. } in outputs() {
-        let c = std::ffi::CString::new(gdi.as_str()).unwrap_or_default();
-        let mut id = 0u32;
-        let r = nvcall!(
-            0xAE457190,
-            "GetDisplayIdByDisplayName",
-            (*const i8, *mut u32),
-            c.as_ptr().cast(),
-            &mut id
-        );
-        if r.is_ok() {
-            names.push((id, name));
-        }
-    }
+    let names: Vec<_> = outputs().into_iter().filter_map(|o| Some((display_id(&o.gdi).ok()?, o.name))).collect();
     let mut out = Vec::new();
     for (src, targets, details) in &cfg.parts {
         for (j, d) in details.iter().enumerate() {
