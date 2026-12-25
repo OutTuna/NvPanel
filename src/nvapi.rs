@@ -174,6 +174,7 @@ pub struct Value {
 pub struct ProfileInfo {
     pub name: String,
     pub apps: u32,
+    pub predefined: bool,
 }
 
 pub struct Session(Handle);
@@ -242,7 +243,7 @@ impl Session {
     pub fn info(&self, p: Handle) -> Res<ProfileInfo> {
         let mut b = Buf::versioned(PROFILE_SIZE, 1);
         nvcall!(0x61CD6FD6, "GetProfileInfo", (Handle, Handle, *mut c_void), self.0, p, b.ptr())?;
-        Ok(ProfileInfo { name: b.wstr(4), apps: b.get(4108) })
+        Ok(ProfileInfo { name: b.wstr(4), apps: b.get(4108), predefined: b.get(4104) != 0 })
     }
 
     pub fn profiles(&self) -> Res<Vec<ProfileInfo>> {
