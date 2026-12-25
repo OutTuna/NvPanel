@@ -13,30 +13,37 @@ use winreg::RegKey;
 pub type Ramp = [[u16; 256]; 3];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Color {
+pub struct Tone {
     pub brightness: i32,
     pub contrast: i32,
     pub gamma: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Color {
+    pub tone: [Tone; 3],
     pub vibrance: i32,
     pub hue: i32,
 }
 
-pub const NEUTRAL: Color = Color { brightness: 50, contrast: 50, gamma: 100, vibrance: 50, hue: 0 };
+pub const EVEN: Tone = Tone { brightness: 50, contrast: 50, gamma: 100 };
+pub const NEUTRAL: Color = Color { tone: [EVEN; 3], vibrance: 50, hue: 0 };
 
-impl Color {
-    fn tone(&self) -> (i32, i32, i32) {
-        (self.brightness, self.contrast, self.gamma)
-    }
-
-    pub fn ramp(&self) -> Ramp {
+impl Tone {
+    fn row(&self) -> [u16; 256] {
         let gain = 0.5 + self.contrast as f64 / 100.0;
         let shift = (self.brightness - 50) as f64 / 200.0;
         let power = 100.0 / self.gamma.max(1) as f64;
-        let row = std::array::from_fn(|i| {
+        std::array::from_fn(|i| {
             let y = (i as f64 / 255.0).powf(power);
             (((y - 0.5) * gain + 0.5 + shift).clamp(0.0, 1.0) * 65535.0).round() as u16
-        });
-        [row; 3]
+        })
+    }
+}
+
+impl Color {
+    pub fn ramp(&self) -> Ramp {
+        self.tone.map(|t| t.row())
     }
 }
 
@@ -118,7 +125,7 @@ pub fn restore(gdi: &str, s: &State) -> Res<()> {
 }
 
 pub fn change(gdi: &str, from: &Color, to: &Color) -> Res<()> {
-    if from.tone() != to.tone() {
+    if from.tone != to.tone {
         set_ramp(gdi, &to.ramp())?;
     }
     if from.vibrance != to.vibrance {
@@ -150,24 +157,25 @@ fn parse(text: &str) -> Saved {
         let mut p = l.split('|');
         let key = p.next()?.to_string();
         let v: Vec<i32> = p.map(|x| x.parse().ok()).collect::<Option<_>>()?;
-        let [brightness, contrast, gamma, vibrance, hue] = v[..] else { return None };
-        Some((
-            key,
-            Color {
-                brightness: brightness.clamp(0, 100),
-                contrast: contrast.clamp(0, 100),
-                gamma: gamma.clamp(30, 280),
-                vibrance: vibrance.clamp(0, 100),
-                hue: hue.rem_euclid(360),
-            },
-        ))
+        let tone = |v: &[i32]| Tone {
+            brightness: v[0].clamp(0, 100),
+            contrast: v[1].clamp(0, 100),
+            gamma: v[2].clamp(30, 280),
+        };
+        let (tone, rest) = match v.len() {
+            5 => ([tone(&v); 3], &v[3..]),
+            11 => ([tone(&v), tone(&v[3..]), tone(&v[6..])], &v[9..]),
+            _ => return None,
+        };
+        Some((key, Color { tone, vibrance: rest[0].clamp(0, 100), hue: rest[1].rem_euclid(360) }))
     };
     text.lines().filter_map(line).collect()
 }
 
 fn print(s: &Saved) -> String {
+    let tone = |t: &Tone| format!("{}|{}|{}", t.brightness, t.contrast, t.gamma);
     s.iter()
-        .map(|(k, c)| format!("{k}|{}|{}|{}|{}|{}\n", c.brightness, c.contrast, c.gamma, c.vibrance, c.hue))
+        .map(|(k, c)| format!("{k}|{}|{}|{}\n", c.tone.each_ref().map(tone).join("|"), c.vibrance, c.hue))
         .collect()
 }
 
