@@ -54,13 +54,13 @@ impl Form {
         let mut changed = false;
         ui::step(ui, t(("Режим отображения (на базе Windows):", "Display mode (as reported by Windows):")));
         let number = |ui: &mut egui::Ui, v: &mut u32| {
-            ui.add_sized([110.0, 32.0], DragValue::new(v).range(320..=16_384).speed(2.0)).changed()
+            ui.add_sized([FIELD, 32.0], DragValue::new(v).range(320..=16_384).speed(2.0)).changed()
         };
         changed |= row(ui, ("Горизонтальные пиксели:", "Horizontal pixels:"), |ui| number(ui, &mut self.size.0));
         changed |= row(ui, ("Вертикальные линии:", "Vertical lines:"), |ui| number(ui, &mut self.size.1));
         changed |= row(ui, ("Частота обновления (Гц):", "Refresh rate (Hz):"), |ui| {
             let v = DragValue::new(&mut self.hz).range(20.0..=1000.0).speed(0.1).max_decimals(3);
-            ui.add_sized([110.0, 32.0], v).changed()
+            ui.add_sized([FIELD, 32.0], v).changed()
         });
         ui.add_space(6.0);
         ui::step(ui, t(("Синхронизация:", "Timing:")));
@@ -71,7 +71,7 @@ impl Form {
         }
         let by_hand = self.standard == MANUAL;
         egui::Grid::new("timing").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
-            ui.allocate_space(vec2(196.0, 0.0));
+            ui.allocate_space(vec2(204.0, 0.0));
             for name in [("По горизонтали", "Horizontal"), ("По вертикали", "Vertical")] {
                 ui.label(RichText::new(t(name)).color(p().muted));
             }
@@ -87,14 +87,14 @@ impl Form {
                 ui.label(t(name));
                 for l in &mut self.lines {
                     let v = DragValue::new(part(l)).range(1..=32_767);
-                    changed |= ui.add_enabled_ui(by_hand, |ui| ui.add_sized([110.0, 28.0], v)).inner.changed();
+                    changed |= ui.add_enabled_ui(by_hand, |ui| ui.add_sized([FIELD, 28.0], v)).inner.changed();
                 }
                 ui.end_row();
             }
             ui.label(t(("Полярность", "Polarity")));
             for l in &mut self.lines {
                 let text = if l.negative { ("Отрицательная", "Negative") } else { ("Положительная", "Positive") };
-                if ui.add_enabled_ui(by_hand, |ui| ui::plain(ui, t(text))).inner.clicked() {
+                if ui.add_enabled_ui(by_hand, |ui| ui::wide(ui, t(text), FIELD)).inner.clicked() {
                     l.negative = !l.negative;
                     changed = true;
                 }
@@ -127,6 +127,8 @@ impl Form {
         ui::note(ui, &(signal + &scaled));
     }
 }
+
+const FIELD: f32 = 124.0;
 
 impl App {
     pub fn maker_dialog(&mut self, ctx: &egui::Context) {

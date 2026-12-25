@@ -30,8 +30,8 @@ impl Shown {
         tr!("{width} x {height}, {hz} Гц", "{width} x {height}, {hz} Hz")
     }
 
-    pub fn aspect(&self) -> f32 {
-        self.setup.mode.width as f32 / self.setup.mode.height.max(1) as f32
+    pub fn size(&self) -> (u32, u32) {
+        (self.setup.mode.width, self.setup.mode.height)
     }
 }
 
@@ -270,7 +270,7 @@ impl App {
         ui.horizontal(|ui| {
             for (i, s) in self.desk.shown.iter().enumerate() {
                 let on = i == self.desk.pick;
-                if ui::monitor(ui, on, on || !dirty, &s.out.name, &s.about(), s.aspect()) && !on {
+                if ui::monitor(ui, on, on || !dirty, &s.out.name, &s.about(), s.size()) && !on {
                     open = Some(i);
                 }
             }
@@ -417,14 +417,8 @@ impl App {
                             }
                         }
                     });
-                    let (rect, _) = ui.allocate_exact_size(vec2(214.0, 178.0), Sense::hover());
                     let Mode { width, height, .. } = e.setup.mode;
-                    let at = rect.center() - vec2(0.0, 6.0);
-                    let aspect = width as f32 / height.max(1) as f32;
-                    let screen = ui::monitor_shape(ui.painter(), at, vec2(200.0, 150.0), aspect, true, true);
-                    let arrow = ["\u{E74A}", "\u{E72B}", "\u{E74B}", "\u{E72A}"][e.setup.turn as usize % 4];
-                    ui.painter().circle_filled(screen.center(), 22.0, Color32::from_black_alpha(150));
-                    ui.painter().text(screen.center(), Align2::CENTER_CENTER, arrow, ui::glyph(20.0), Color32::WHITE);
+                    ui::turned(ui, vec2(214.0, 178.0), width as f32 / height.max(1) as f32, e.setup.turn);
                 });
             });
         });
@@ -737,8 +731,7 @@ pub fn open_uri(uri: &str) {
 
 fn arrange(ui: &mut egui::Ui, places: &mut [Place], chosen: &mut usize) {
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 230.0), Sense::hover());
-    ui.painter().rect_filled(area, 8, if ui::light() { p().hover } else { p().bg });
-    ui.painter().rect_stroke(area, 8, Stroke::new(1.0, p().line), StrokeKind::Inside);
+    ui.painter().rect_filled(area, 4, p().chrome);
     let on: Vec<usize> = (0..places.len()).filter(|i| places[*i].on).collect();
     let id = ui.scope_id().with("arrange");
     let frame = |places: &[Place]| {
@@ -775,17 +768,19 @@ fn arrange(ui: &mut egui::Ui, places: &mut [Place], chosen: &mut usize) {
             desktop::snap(places, *i);
             desktop::make_primary(places, main);
         }
+        let painter = ui.painter().with_clip_rect(area);
         let screen = rect.shrink(4.0);
-        ui.painter().with_clip_rect(area).rect_filled(rect.shrink(1.0), 5, p().edge);
-        ui::scene(&ui.painter().with_clip_rect(area), screen, if *chosen == *i { 1.0 } else { 0.6 });
+        painter.rect_filled(rect.shrink(1.0), 4, Color32::from_gray(22));
+        ui::desktop(&painter, screen);
+        painter.rect_filled(screen, 1, Color32::from_black_alpha(if *chosen == *i { 150 } else { 185 }));
         if *chosen == *i {
-            ui.painter().with_clip_rect(area).rect_stroke(rect.shrink(1.0), 5, Stroke::new(2.0, p().accent), StrokeKind::Inside);
+            painter.rect_stroke(rect, 5, Stroke::new(3.0, p().accent), StrokeKind::Inside);
         }
-        let label = format!("{}", n + 1);
-        ui.painter().with_clip_rect(area).text(screen.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, label, ui::title(26.0), Color32::WHITE);
+        let middle = screen.center();
+        painter.text(middle - vec2(0.0, 10.0), Align2::CENTER_CENTER, format!("{}", n + 1), ui::title(28.0), Color32::WHITE);
         let main = if desktop::is_primary(&places[*i]) { t(MAIN) } else { "" };
         let name = format!("{} {main}", q.name);
-        ui.painter().with_clip_rect(area).text(screen.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, name, ui::regular(12.0), Color32::WHITE);
+        painter.text(middle + vec2(0.0, 16.0), Align2::CENTER_CENTER, name.trim(), ui::regular(13.0), Color32::WHITE);
     }
     ui.data_mut(|d| d.insert_temp(id, hold));
 }

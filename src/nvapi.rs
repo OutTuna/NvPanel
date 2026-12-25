@@ -402,12 +402,6 @@ impl Session {
     }
 }
 
-pub fn setting_name(id: u32) -> Option<String> {
-    let mut b = Buf::new(4096);
-    nvcall!(0xD61CBE6E, "GetSettingNameFromId", (u32, *mut c_void), id, b.ptr()).ok()?;
-    Some(b.wstr(0))
-}
-
 pub fn setting_values(id: u32) -> Res<(u32, Vec<u32>)> {
     let mut b = Buf::versioned(VALUES_SIZE, 1);
     let mut n = 100u32;

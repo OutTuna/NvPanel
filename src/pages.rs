@@ -131,7 +131,7 @@ const TABLE_HELP: (Text, Text) = (
         "Список настроек видеокарты. Щёлкните параметр справа, чтобы его изменить.",
         "The list of graphics card settings. Click a value on the right to change it.",
     ),
-    ("Точкой слева отмечено то, что задано вручную.", "A dot on the left marks values that were set by hand."),
+    ("Зелёным выделено то, что задано вручную.", "Values that were set by hand are green."),
 );
 const VIDEO_HELP: (Text, Text) = (
     (
@@ -263,14 +263,21 @@ impl App {
         }
     }
 
-    fn page_3d(&mut self, ui: &mut egui::Ui) {
+    pub fn sheets(&mut self, ui: &mut egui::Ui) {
         let program = self.target != Target::Global;
         let names = [
             t(("Глобальные параметры", "Global Settings")),
             t(("Программные настройки", "Program Settings")),
         ];
-        let tab = ui::tabs(ui, &names, program.into());
-        ui.add_space(6.0);
+        match ui::sheets(ui, &names, program.into()) {
+            Some(0) if program => self.open(Target::Global),
+            Some(1) if !program => self.open_program(),
+            _ => {}
+        }
+    }
+
+    fn page_3d(&mut self, ui: &mut egui::Ui) {
+        let program = self.target != Target::Global;
         if program {
             ui::step(ui, t(("1. Выберите программу для настройки:", "1. Select a program to customize:")));
             self.program_row(ui);
@@ -284,7 +291,7 @@ impl App {
             ui.add_space(4.0);
             ui::step(ui, t(("2. Укажите настройки для этой программы:", "2. Specify the settings for this program:")));
         }
-        let height = ui.available_height() - 56.0;
+        let height = ui.available_height() - 34.0;
         ui::table(ui, t(("Функция", "Feature")), t(("Параметр", "Setting")), |ui, middle| {
             let sync = self.desk.can_sync();
             let hidden = |id: u32| (id == MONITOR_TECH && !sync) || (id == SHADER_CACHE && program);
@@ -294,18 +301,11 @@ impl App {
             rows.sort_by_key(|i| name(*i).to_lowercase());
             let list = egui::ScrollArea::vertical().auto_shrink([false, true]).min_scrolled_height(120.0);
             list.max_height(height).show(ui, |ui| {
-                ui.add_space(4.0);
                 for i in rows {
                     if i < DEFS.len() { self.feature(ui, middle, i) } else { self.fixed(ui, middle, i) }
                 }
-                ui.add_space(4.0);
             });
         });
-        match tab {
-            Some(0) if program => self.open(Target::Global),
-            Some(1) if !program => self.open_program(),
-            _ => {}
-        }
     }
 
     fn program_row(&mut self, ui: &mut egui::Ui) {
@@ -379,6 +379,7 @@ impl App {
             middle,
             name: t(x.name),
             value: t(x.value),
+            was: None,
             own: false,
             changed: false,
             selected: self.row == Some(i),
@@ -412,11 +413,14 @@ impl App {
             None => cur.filter(|c| c.source == Source::Own).map(|c| c.value),
         };
         let value = own.map_or_else(|| inherit.clone(), |v| d.label(v));
+        let was = cur.filter(|c| c.source == Source::Own).map_or_else(|| inherit.clone(), |c| d.label(c.value));
+        let was = format!("{} {was}", t(("было:", "was:")));
         let level = d.id == AA_LEVEL;
         let (row, cell) = ui::feature(ui, &Feature {
             middle,
             name: t(d.name),
             value: &value,
+            was: Some(&was),
             own: own.is_some(),
             changed: edited.is_some(),
             selected: self.row == Some(i),
@@ -457,7 +461,7 @@ impl App {
                     ui.horizontal(|ui| {
                         let mut n = (v - s.shift) as i32;
                         let range = (s.min - s.shift) as i32..=(s.max - s.shift) as i32;
-                        let a = ui::slider(ui, width - 100.0, &mut n, range.clone(), *range.start(), t(d.name), None);
+                        let a = ui::slider(ui, width - 100.0, &mut n, range.clone(), t(d.name), None);
                         let b = ui.add(egui::DragValue::new(&mut n).range(range).suffix(s.unit)).changed();
                         if a || b {
                             pick = Some(Some(n as u32 + s.shift));
@@ -487,17 +491,17 @@ impl App {
                 for (i, o) in self.outputs.iter().enumerate() {
                     let on = o.path == c.out.path;
                     let shown = self.desk.shown.iter().find(|s| s.out.path == o.path);
-                    let (about, aspect) = shown.map_or((String::new(), 1.78), |s| (s.about(), s.aspect()));
-                    if ui::monitor(ui, on, on || !dirty, &o.name, &about, aspect) && !on {
+                    let (about, size) = shown.map_or((String::new(), (1920, 1080)), |s| (s.about(), s.size()));
+                    if ui::monitor(ui, on, on || !dirty, &o.name, &about, size) && !on {
                         open = Some(i);
                     }
                 }
             });
             ui.add_space(8.0);
             let mut v = c.cur;
+            let wide = ui.available_width() > 680.0;
             ui.horizontal_top(|ui| {
-                let side = 252.0;
-                let left = ui.available_width() - side - 20.0;
+                let left = ui.available_width() - if wide { SIDE + 20.0 } else { 0.0 };
                 ui.vertical(|ui| {
                     ui.set_width(left);
                     ui::card(ui, |ui| {
@@ -541,18 +545,29 @@ impl App {
                         self.status = Some((false, e.to_string()));
                     }
                 });
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.set_width(side);
-                    ui::step(ui, t(("Эталонное изображение:", "Reference image:")));
-                    ui.add(Image::new((picture, vec2(side, side * 168.0 / 252.0))).corner_radius(10));
-                    ui::note(ui, t((
-                        "Все ступени должны различаться, и светлые, и тёмные.",
-                        "Every step should be visible, both light and dark.",
-                    )));
-                    ui::curve(ui, vec2(side, 132.0), &c.cur.ramp());
-                });
+                if wide {
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(SIDE);
+                        sample(ui, picture);
+                        ui::curve(ui, CURVE, &c.cur.ramp());
+                    });
+                }
             });
+            if !wide {
+                ui.add_space(12.0);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(SIDE);
+                        sample(ui, picture);
+                    });
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(26.0);
+                        ui::curve(ui, CURVE, &c.cur.ramp());
+                    });
+                });
+            }
             if v != c.cur {
                 to = Some(v);
             }
@@ -579,8 +594,7 @@ impl App {
                 for x in &self.monitors {
                     let shown = self.desk.shown.iter().find(|s| x.name == s.out.name);
                     let about = shown.map_or_else(|| format!("{} x {}", x.width, x.height), |s| s.about());
-                    let aspect = x.width as f32 / x.height.max(1) as f32;
-                    if ui::monitor(ui, x.id == id, x.id == id || !dirty, &x.name, &about, aspect) && x.id != id {
+                    if ui::monitor(ui, x.id == id, x.id == id || !dirty, &x.name, &about, (x.width, x.height)) && x.id != id {
                         open = Some((x.id, x.scaling));
                     }
                 }
@@ -690,6 +704,18 @@ pub const COLORS: &[ColorRow] = &[
     },
 ];
 
+const SIDE: f32 = 252.0;
+const CURVE: egui::Vec2 = vec2(SIDE, 132.0);
+
+fn sample(ui: &mut egui::Ui, picture: egui::TextureId) {
+    ui::step(ui, t(("Эталонное изображение:", "Reference image:")));
+    ui.add(Image::new((picture, vec2(SIDE, 168.0))).corner_radius(4));
+    ui::note(ui, t((
+        "Все ступени должны различаться, и светлые, и тёмные.",
+        "Every step should be visible, both light and dark.",
+    )));
+}
+
 pub const COLOR_TIP: (Text, Text) = (
     ("Настройки цвета выбранного дисплея.", "Color settings of the selected display."),
     ("Наведите курсор на ползунок, чтобы узнать, что он меняет.", "Point at a slider to see what it changes."),
@@ -705,7 +731,7 @@ impl ColorRow {
                 ui.label(t(self.name));
             });
             let w = ui.available_width() - 66.0 - 32.0 - 12.0;
-            ui::slider(ui, w, v, self.range.clone(), self.neutral, t(self.name), track);
+            ui::slider(ui, w, v, self.range.clone(), t(self.name), track);
             let mut number = egui::DragValue::new(v).range(self.range.clone()).suffix(self.unit);
             if self.unit.is_empty() {
                 number = number

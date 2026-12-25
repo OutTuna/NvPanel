@@ -11,7 +11,7 @@ use crate::programs::{self, Program};
 use crate::settings::{self, Def, Snapshot, Target, AA_LEVEL, AA_MODE, DEFS, GSYNC_SHOWN, PHYSX_SHOWN};
 use crate::signal::{self, Signal};
 use crate::ui::{self, p};
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke};
+use eframe::egui::{self, Frame, Margin, RichText, Stroke};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -39,10 +39,9 @@ pub enum Page {
     VideoImage,
 }
 
-const TREE: [(&str, Text, &[Page]); 3] = [
-    (ui::CUBE, ("Параметры 3D", "3D Settings"), &[Page::Preview, Page::Settings3d, Page::Physx]),
+const TREE: [(Text, &[Page]); 3] = [
+    (("Параметры 3D", "3D Settings"), &[Page::Preview, Page::Settings3d, Page::Physx]),
     (
-        ui::DISPLAY,
         ("Дисплей", "Display"),
         &[
             Page::Resolution,
@@ -55,7 +54,7 @@ const TREE: [(&str, Text, &[Page]); 3] = [
             Page::Multi,
         ],
     ),
-    (ui::VIDEO, ("Видео", "Video"), &[Page::VideoColor, Page::VideoImage]),
+    (("Видео", "Video"), &[Page::VideoColor, Page::VideoImage]),
 ];
 
 pub struct ColorPage {
@@ -590,7 +589,7 @@ impl App {
                 }
             }
         });
-        for (i, name) in [(0, TREE[0].1), (1, TREE[1].1)] {
+        for (i, name) in [(0, TREE[0].0), (1, TREE[1].0)] {
             ui.menu_button(t(name), |ui| {
                 ui.set_width(290.0);
                 if ui::item(ui, self.marks[i], t(MARKS[i].name)) {
@@ -609,7 +608,7 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.set_min_height(34.0);
+            ui.set_min_height(36.0);
             ui.spacing_mut().item_spacing.x = 2.0;
             if ui::icon_button(ui, !self.back.is_empty(), ui::BACK, t(("Назад", "Back"))).clicked() {
                 self.step_back();
@@ -638,15 +637,18 @@ impl App {
 
     fn tasks(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("system").frame(Frame::new()).show_separator_line(false).show(ui, |ui| {
-            if ui::ghost(ui, true, ui::INFO, t(("Сведения о системе", "System Information"))).clicked() {
-                self.info = Some(programs::system());
-            }
+            ui.horizontal(|ui| {
+                if ui::ghost(ui, true, ui::INFO, t(("Сведения о системе", "System Information"))).clicked() {
+                    self.info = Some(programs::system());
+                }
+            });
+            ui.add_space(2.0);
         });
         egui::CentralPanel::no_frame().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for (i, (icon, name, pages)) in TREE.iter().enumerate() {
-                    ui::group(ui, icon, t(*name), &mut self.groups[i]);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (i, (name, pages)) in TREE.iter().enumerate() {
+                    ui::group(ui, [ui::CUBE, ui::DISPLAY, ui::VIDEO][i], t(*name), &mut self.groups[i]);
                     if self.groups[i] {
                         for page in *pages {
                             if ui::task(ui, self.page == *page, page.title()).clicked() {
@@ -662,30 +664,32 @@ impl App {
 
     fn heading(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.set_min_height(36.0);
+            ui.set_min_height(30.0);
             let restores =
                 matches!(self.page, Page::Settings3d | Page::Color | Page::VideoColor | Page::VideoImage);
-            let room = ui.available_width() - if restores { 170.0 } else { 0.0 };
-            let size = if self.page.title().chars().count() as f32 * 13.5 > room { 20.0 } else { 25.0 };
-            ui.label(RichText::new(self.page.title()).font(ui::title(size)));
+            ui.label(RichText::new(self.page.title()).font(ui::title(26.0)));
             if !restores {
                 return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let long = t(("Восстановить значения по умолчанию", "Restore Defaults"));
                 let short = t(("Восстановить", "Restore"));
-                let text = if ui.available_width() > 330.0 { long } else { short };
-                let r = ui::ghost(ui, self.can_restore(), ui::UNDO, text);
+                let (room, can) = (ui.available_width(), self.can_restore());
                 let hint = t((
                     "Вернёт стандартные значения. Нужно ещё нажать «Применить».",
                     "Brings the default values back. You still need to press “Apply”.",
                 ));
-                if r.on_hover_text(hint).clicked() {
+                let r = if room > 150.0 {
+                    ui::ghost(ui, can, ui::UNDO, if room > 320.0 { long } else { short }).on_hover_text(hint)
+                } else {
+                    ui::icon_button(ui, can, ui::UNDO, hint)
+                };
+                if r.clicked() {
                     self.restore_page();
                 }
             });
         });
-        ui::note(ui, self.page.about());
+        ui.label(RichText::new(self.page.about()).color(p().muted));
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
@@ -698,6 +702,7 @@ impl App {
         ];
         ui.horizontal_top(|ui| {
             let narrow = ui.available_width() < 770.0;
+            ui.spacing_mut().item_spacing.x = 8.0;
             let room = ui.available_width() - if narrow { 116.0 } else { 250.0 };
             let show = |ui: &mut egui::Ui, w: f32, (name, text): (Text, &str)| {
                 if text.is_empty() {
@@ -706,7 +711,7 @@ impl App {
                 ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(w);
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(RichText::new(t(name)).font(ui::semibold(13.0)));
+                    ui.label(RichText::new(t(name)).font(ui::semibold(14.0)));
                     ui::note(ui, text);
                 });
             };
@@ -885,37 +890,48 @@ impl App {
     fn draw(&mut self, ui: &mut egui::Ui) {
         if ui::sync(ui.ctx()) || !self.painted {
             self.painted = true;
-            ui::paint_caption(ui.ctx());
+            ui::paint_caption();
         }
         ui.painter().rect_filled(ui.max_rect(), 0, p().chrome);
         let bar = |x, y| Frame::new().inner_margin(Margin::symmetric(x, y));
-        egui::Panel::top("top").frame(bar(10, 4)).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
-        let side = egui::Panel::left("tasks").exact_size(286.0).resizable(false).show_separator_line(false);
-        side.frame(bar(10, 8)).show(ui, |ui| self.tasks(ui));
+        egui::Panel::top("top").frame(bar(8, 2)).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
+        let side = egui::Panel::left("tasks").exact_size(296.0).resizable(false).show_separator_line(false);
+        side.frame(Frame::new().inner_margin(Margin { left: 8, right: 12, top: 8, bottom: 8 })).show(ui, |ui| self.tasks(ui));
         let area = ui.available_rect_before_wrap();
-        let round = CornerRadius { nw: 12, ..CornerRadius::ZERO };
-        ui.painter().rect_filled(area, round, p().bg);
-        ui.painter().rect_stroke(area, round, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
-        let silent = self.help().0.is_empty();
-        if !silent && ui.available_height() > 520.0 {
-            let foot = egui::Panel::bottom("help").exact_size(130.0).frame(bar(32, 14)).show_separator_line(false);
-            let r = foot.show(ui, |ui| self.footer(ui)).response.rect;
-            ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, p().line));
-        } else if !silent && self.dirty() {
-            let foot = egui::Panel::bottom("help").frame(bar(32, 10)).show_separator_line(false);
-            foot.show(ui, |ui| self.footer(ui));
-        }
-        let content = egui::CentralPanel::default().frame(Frame::new().inner_margin(Margin {
-            left: 32,
-            right: 32,
-            top: 20,
-            bottom: 0,
-        }));
-        let r = content.show(ui, |ui| {
+        let sheets = self.page == Page::Settings3d;
+        let band = Frame::new().inner_margin(Margin { left: 24, right: 20, top: 6, bottom: if sheets { 0 } else { 14 } });
+        let band = egui::Panel::top("title").frame(band).show_separator_line(false);
+        let low = band.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             self.heading(ui);
-            ui.add_space(10.0);
-            self.page(ui);
+            if sheets {
+                ui.add_space(12.0);
+                self.sheets(ui);
+            }
         });
+        let layer = ui.painter().add(egui::Shape::Noop);
+        let mut sheet = egui::Rect::from_min_max(egui::pos2(area.left(), low.response.rect.bottom()), area.max - egui::vec2(8.0, 8.0));
+        let silent = self.help().0.is_empty();
+        let foot = egui::Panel::bottom("help").frame(bar(24, 14)).show_separator_line(false);
+        let foot = if !silent && ui.available_height() > 440.0 {
+            Some(foot.exact_size(if ui.available_width() < 770.0 { 124.0 } else { 108.0 }))
+        } else if !silent && self.dirty() {
+            Some(foot)
+        } else {
+            None
+        };
+        if let Some(foot) = foot {
+            let r = foot.show(ui, |ui| self.footer(ui)).response.rect;
+            sheet.max.y = r.top();
+        }
+        ui.painter().set(layer, egui::epaint::RectShape::filled(sheet, 8, p().bg));
+        let content = egui::CentralPanel::default().frame(Frame::new().inner_margin(Margin {
+            left: 24,
+            right: 24,
+            top: 14,
+            bottom: 4,
+        }));
+        let r = content.show(ui, |ui| self.page(ui));
         let ctx = ui.ctx().clone();
         self.status(&ctx, r.response.rect);
         self.dialogs(&ctx);
@@ -926,12 +942,12 @@ pub fn dialog(id: &str) -> egui::Modal {
     let frame = Frame::new()
         .fill(p().card)
         .stroke(Stroke::new(1.0, p().edge))
-        .corner_radius(14)
+        .corner_radius(8)
         .shadow(egui::epaint::Shadow {
             offset: [0, 16],
             blur: 48,
             spread: 0,
-            color: egui::Color32::from_black_alpha(110),
+            color: egui::Color32::from_black_alpha(90),
         })
         .inner_margin(Margin::same(26));
     egui::Modal::new(egui::Id::unique(id)).frame(frame)

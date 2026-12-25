@@ -177,7 +177,7 @@ impl App {
             ui.horizontal(|ui| {
                 for (i, s) in self.desk.shown.iter().enumerate() {
                     let on = i == film.pick;
-                    if ui::monitor(ui, on, on || !film.dirty(), &s.out.name, &s.about(), s.aspect()) && !on {
+                    if ui::monitor(ui, on, on || !film.dirty(), &s.out.name, &s.about(), s.size()) && !on {
                         open = Some(i);
                     }
                 }

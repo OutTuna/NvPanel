@@ -1,4 +1,4 @@
-use crate::lang::{t, tr};
+use crate::lang::tr;
 use crate::nvapi::{initialize, nvcall, Buf, Error, Res};
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -11,21 +11,6 @@ const DETAILS: usize = 128;
 
 pub const TEMPORARY: u32 = 0;
 pub const PERSIST: u32 = 2;
-
-pub fn mode_name(v: u32) -> String {
-    t(match v {
-        0 => ("По умолчанию", "Default"),
-        1 => ("Во весь экран (на выбор драйвера)", "Full-screen (driver's choice)"),
-        2 => ("Во весь экран (ГП)", "Full-screen (GPU)"),
-        3 => ("Не выполнять масштабирование (ГП)", "No scaling (GPU)"),
-        5 => ("Формат изображения (ГП)", "Aspect ratio (GPU)"),
-        6 => ("Формат изображения (на выбор драйвера)", "Aspect ratio (driver's choice)"),
-        7 => ("Не выполнять масштабирование (на выбор драйвера)", "No scaling (driver's choice)"),
-        8 => ("Целочисленное масштабирование", "Integer scaling"),
-        _ => return tr!("другое ({v})", "other ({v})"),
-    })
-    .into()
-}
 
 #[derive(Clone, Debug)]
 pub struct Monitor {

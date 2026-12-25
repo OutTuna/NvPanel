@@ -548,10 +548,6 @@ pub fn index(id: u32) -> usize {
     DEFS.iter().position(|d| d.id == id).unwrap_or(0)
 }
 
-pub fn all() -> impl Iterator<Item = &'static Def> {
-    DEFS.iter().chain([&GSYNC, &PHYSX_SHOWN, &GSYNC_SHOWN])
-}
-
 pub fn read_global(d: &Def) -> Res<u32> {
     let s = Session::open()?;
     let now = d.read(&s, s.base()?)?.map(|v| v.value);
