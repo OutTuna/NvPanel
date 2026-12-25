@@ -75,6 +75,8 @@ fn set_ramp(gdi: &str, ramp: &Ramp) -> Res<()> {
     Ok(())
 }
 
+const INVALID_ARGUMENT: i32 = -5;
+
 fn nv_handle(gdi: &str) -> Res<Handle> {
     initialize()?;
     let name = std::ffi::CString::new(gdi).unwrap_or_default();
@@ -120,8 +122,27 @@ pub fn read(gdi: &str) -> Res<State> {
 }
 
 pub fn restore(gdi: &str, s: &State) -> Res<()> {
-    let r = [set_ramp(gdi, &s.ramp), set_vibrance(gdi, s.vibrance), set_hue(gdi, s.hue)];
+    let now = read(gdi)?;
+    let keep = |same: bool, put: &dyn Fn() -> Res<()>| if same { Ok(()) } else { put() };
+    let r = [
+        keep(now.ramp == s.ramp, &|| set_ramp(gdi, &s.ramp)),
+        keep(now.vibrance == s.vibrance, &|| set_vibrance(gdi, s.vibrance)),
+        keep(now.hue == s.hue, &|| set_hue(gdi, s.hue)),
+    ];
     r.into_iter().collect()
+}
+
+fn refused(r: Res<()>) -> Res<()> {
+    r.map_err(|e| match e.code {
+        INVALID_ARGUMENT => Error {
+            text: tr!(
+                "видеодрайвер завис и не принимает цвет. Нажмите Win+Ctrl+Shift+B: он перезапустится, экран мигнёт",
+                "the graphics driver is stuck and refuses color changes. Press Win+Ctrl+Shift+B to restart it, the screen will blink"
+            ),
+            ..e
+        },
+        _ => e,
+    })
 }
 
 pub fn change(gdi: &str, from: &Color, to: &Color) -> Res<()> {
@@ -129,10 +150,10 @@ pub fn change(gdi: &str, from: &Color, to: &Color) -> Res<()> {
         set_ramp(gdi, &to.ramp())?;
     }
     if from.vibrance != to.vibrance {
-        set_vibrance(gdi, to.vibrance)?;
+        refused(set_vibrance(gdi, to.vibrance))?;
     }
     if from.hue != to.hue {
-        set_hue(gdi, to.hue)?;
+        refused(set_hue(gdi, to.hue))?;
     }
     Ok(())
 }
