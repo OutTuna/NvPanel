@@ -26,7 +26,7 @@ pub const FPS_MAX: u32 = 1000;
 
 const OFF: Text = ("Выкл", "Off");
 const ON: Text = ("Вкл", "On");
-const APP: Text = ("Решает игра", "Application-controlled");
+const APP: Text = ("Решает игра", "App-controlled");
 const OFF_ON: &[(u32, Text)] = &[(0, OFF), (1, ON)];
 
 pub const DEFS: &[Def] = &[
