@@ -148,7 +148,8 @@ pub fn initialize() -> Res<()> {
     nvcall!(0x0150E828, "Initialize", (),)
 }
 
-const INTERNAL: [u32; 2] = [0x10835000, 0x0005F543];
+const INTERNAL: [u32; 7] =
+    [0x10835000, 0x0005F543, 0x10835005, 0x10ECECC9, 0x00598928, 0x002ED8CD, 0x10029538];
 
 const SETTING_SIZE: usize = 12320;
 const PROFILE_SIZE: usize = 4116;
