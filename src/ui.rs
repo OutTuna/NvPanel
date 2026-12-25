@@ -1,6 +1,6 @@
 use eframe::egui::epaint::text::{FontTweak, VariationCoords};
 use eframe::egui::epaint::{Mesh, Shadow};
-use eframe::egui::style::{HandleShape, ScrollStyle};
+use eframe::egui::style::ScrollStyle;
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Galley,
@@ -655,41 +655,48 @@ pub fn slider(
     track: Option<&dyn Fn(f32) -> Color32>,
 ) -> bool {
     let (min, max) = (*range.start() as f32, *range.end() as f32);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::hover());
-    let changed = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        ui.spacing_mut().slider_width = width;
-        let clip = ui.clip_rect();
-        ui.set_clip_rect(Rect::NOTHING);
-        let r = ui.add(egui::Slider::new(v, range).show_value(false).handle_shape(HandleShape::Circle));
-        ui.set_clip_rect(clip);
-        r.widget_info(|| WidgetInfo::slider(true, 0.0, label));
-        let inset = r.rect.height() / 2.5;
-        let rail = Rect::from_center_size(r.rect.center(), vec2(r.rect.width() - inset * 2.0, 4.0));
-        let at = |v: f32| egui::lerp(rail.x_range(), (v - min) / (max - min));
-        let knob = pos2(at(*v as f32), rail.center().y);
-        match track {
-            Some(track) => gradient(ui, rail, track),
-            None => {
-                ui.painter().rect_filled(rail.expand2(vec2(2.0, 0.0)), 2, wash(0.16));
-                let zero = at(neutral as f32);
-                let part = Rect::from_x_y_ranges(zero.min(knob.x)..=zero.max(knob.x), rail.y_range());
-                ui.painter().rect_filled(part, 2, p().accent);
-            }
+    let on = ui.is_enabled();
+    let sense = if on { Sense::click_and_drag() } else { Sense::hover() };
+    let (rect, r) = ui.allocate_exact_size(vec2(width, HEIGHT), sense);
+    let rail = Rect::from_center_size(rect.center(), vec2(rect.width() - 22.0, 4.0));
+    let before = *v;
+    if let Some(at) = r.interact_pointer_pos().filter(|_| r.is_pointer_button_down_on() || r.clicked()) {
+        let part = ((at.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
+        *v = egui::lerp(min..=max, part).round() as i32;
+        r.request_focus();
+    }
+    if r.has_focus() {
+        let filter = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(r.id, filter));
+        let presses = |key| ui.input(|i| i.num_presses(key)) as i32;
+        let steps = presses(egui::Key::ArrowRight) - presses(egui::Key::ArrowLeft);
+        *v = (*v + steps).clamp(*range.start(), *range.end());
+    }
+    r.widget_info(|| WidgetInfo::slider(on, *v as f64, label));
+    let faint = |c: Color32| if on { c } else { c.gamma_multiply(0.45) };
+    let at = |v: f32| egui::lerp(rail.x_range(), (v - min) / (max - min));
+    let knob = pos2(at(*v as f32), rail.center().y);
+    match track {
+        Some(track) => gradient(ui, rail, &|x| faint(track(x))),
+        None => {
+            ui.painter().rect_filled(rail.expand2(vec2(2.0, 0.0)), 2, faint(wash(0.16)));
+            let zero = at(neutral as f32);
+            let part = Rect::from_x_y_ranges(zero.min(knob.x)..=zero.max(knob.x), rail.y_range());
+            ui.painter().rect_filled(part, 2, faint(p().accent));
         }
-        let grow = soft(ui, &r, r.hovered() || r.dragged());
-        ui.painter().circle_filled(knob + vec2(0.0, 1.0), 9.5, Color32::from_black_alpha(50));
-        ui.painter().circle_filled(knob, 9.0, if light() { Color32::WHITE } else { rgb(236, 236, 240) });
-        ui.painter().circle_stroke(knob, 9.0, Stroke::new(1.0, Color32::from_black_alpha(40)));
-        let core = track.map_or(p().accent, |t| t((*v as f32 - min) / (max - min)));
-        ui.painter().circle_filled(knob, 4.5 + grow, core);
-        if r.has_focus() {
-            ui.painter().circle_stroke(knob, 11.0, Stroke::new(1.5, p().accent));
-        }
-        r.changed()
-    });
-    changed.inner
+    }
+    let grow = soft(ui, &r, r.hovered() || r.dragged());
+    let face = if light() { Color32::WHITE } else { rgb(236, 236, 240) };
+    ui.painter().circle_filled(knob + vec2(0.0, 1.0), 9.5, Color32::from_black_alpha(50));
+    ui.painter().circle_filled(knob, 9.0, if on { face } else { p().muted });
+    ui.painter().circle_stroke(knob, 9.0, Stroke::new(1.0, Color32::from_black_alpha(40)));
+    let core = track.map_or(p().accent, |t| t((*v as f32 - min) / (max - min)));
+    ui.painter().circle_filled(knob, 4.5 + grow, if on { core } else { p().control });
+    if r.has_focus() && !r.is_pointer_button_down_on() {
+        ui.painter().circle_stroke(knob, 11.0, Stroke::new(1.5, p().accent));
+    }
+    *v != before
 }
-
 fn gradient(ui: &Ui, rail: Rect, track: &dyn Fn(f32) -> Color32) {
     const STEPS: u32 = 48;
     let cap = rail.height() / 2.0;
