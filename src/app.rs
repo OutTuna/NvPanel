@@ -1,42 +1,35 @@
-use crate::color::{self, Color, NEUTRAL};
+use crate::color::{self, Color};
 use crate::display::{self, Monitor, Output};
-use crate::lang::{self, t, tr};
+use crate::lang::{self, t, tr, Text};
 use crate::menu;
 use crate::nvapi::{setting_values, Res, Session, Source};
-use crate::settings::{self, Kind, Snapshot, Target, DEFS, FPS_MAX, FPS_MIN};
-use crate::ui::{self, Fit, Lead};
-use eframe::egui::epaint::Hsva;
-use eframe::egui::{self, Color32, Frame, RichText};
+use crate::pages::COLOR_TIP;
+use crate::programs::{self, Program};
+use crate::settings::{self, Snapshot, Target, DEFS};
+use crate::ui::{self, p};
+use eframe::egui::{self, Frame, Margin, RichText};
 use std::collections::BTreeMap;
-use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const CONFIRM: Duration = Duration::from_secs(15);
-const MAX_HITS: usize = 200;
-const CANCEL: lang::Text = ("Отменить", "Cancel");
-const DEFAULTS: lang::Text = ("Вернуть стандартные", "Restore defaults");
-const REFRESH: lang::Text = ("Обновить", "Refresh");
-const GROUPS: &[(lang::Text, &[usize])] = &[
-    (("Отклик и частота кадров", "Latency and frame rate"), &[5, 4, 6, 7]),
-    (("Производительность", "Performance"), &[8, 9]),
-    (("Сглаживание", "Antialiasing"), &[1, 2, 3]),
-    (("Текстуры", "Textures"), &[0, 10, 11, 12, 13]),
-];
+const APPLY: Text = ("Применить", "Apply");
+const CANCEL: Text = ("Отмена", "Cancel");
+const YES: Text = ("Да", "Yes");
+const NO: Text = ("Нет", "No");
 
-#[derive(PartialEq, Clone, Copy)]
-enum Page {
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum Page {
     Settings3d,
     Color,
     Screen,
-    More,
 }
 
-struct ColorPage {
-    out: Output,
+pub struct ColorPage {
+    pub out: Output,
     base: color::State,
     start: Color,
-    cur: Color,
+    pub cur: Color,
 }
 
 struct Trial {
@@ -47,23 +40,34 @@ struct Trial {
 }
 
 pub struct App {
-    page: Page,
-    status: Option<(bool, String)>,
+    pub page: Page,
+    back: Vec<Page>,
+    forward: Vec<Page>,
+    groups: [bool; 2],
+    pub status: Option<(bool, String)>,
     status_since: Option<(String, f64)>,
     profiles: Vec<String>,
     recent: Vec<String>,
-    query: String,
-    hits: Vec<String>,
-    target: Target,
+    found: Vec<Program>,
+    pub only_found: bool,
+    pub query: String,
+    pub hits: Vec<Program>,
+    pub target: Target,
     apps: Vec<String>,
-    now: Snapshot,
-    defaults: Vec<Option<u32>>,
-    edits: BTreeMap<usize, Option<u32>>,
-    monitors: Vec<Monitor>,
-    outputs: Vec<Output>,
-    color: Option<ColorPage>,
+    pub predefined: bool,
+    pub now: Snapshot,
+    pub defaults: Vec<Option<u32>>,
+    pub edits: BTreeMap<usize, Option<u32>>,
+    pub row: Option<usize>,
+    pub tip: (Text, Text),
+    pub monitors: Vec<Monitor>,
+    pub screen: Option<(u32, u32)>,
+    pub outputs: Vec<Output>,
+    pub color: Option<ColorPage>,
     trial: Option<Trial>,
     restore: Option<PathBuf>,
+    pub removing: Option<String>,
+    info: Option<Vec<(Text, String)>>,
 }
 
 fn recent_file() -> PathBuf {
@@ -78,24 +82,36 @@ impl App {
             .unwrap_or_default();
         let mut a = App {
             page: Page::Settings3d,
+            back: Vec::new(),
+            forward: Vec::new(),
+            groups: [true; 2],
             status: None,
             status_since: None,
             profiles: Vec::new(),
             recent,
+            found: Vec::new(),
+            only_found: true,
             query: String::new(),
             hits: Vec::new(),
             target: Target::Global,
             apps: Vec::new(),
+            predefined: true,
             now: vec![None; DEFS.len()],
             defaults: vec![None; DEFS.len()],
             edits: BTreeMap::new(),
+            row: None,
+            tip: COLOR_TIP,
             monitors: Vec::new(),
+            screen: None,
             outputs: Vec::new(),
             color: None,
             trial: None,
             restore: None,
+            removing: None,
+            info: None,
         };
         a.reload_profiles();
+        a.found = a.report(programs::found()).unwrap_or_default();
         a.defaults = DEFS.iter().map(|d| setting_values(d.id).ok().map(|v| v.0)).collect();
         a.open(Target::Global);
         a
@@ -123,46 +139,84 @@ impl App {
         }
     }
 
-    fn open(&mut self, t: Target) {
+    fn save_recent(&self) {
+        let _ = std::fs::create_dir_all(settings::data_dir());
+        let _ = std::fs::write(recent_file(), self.recent.join("\n"));
+    }
+
+    pub fn open(&mut self, t: Target) {
+        if t == self.target && !self.edits.is_empty() {
+            return;
+        }
         if !self.edits.is_empty() {
-            self.status = Some((false, tr!("Сначала примени или отмени изменения", "Apply or cancel your changes first")));
+            self.status = Some((false, tr!("Сначала примените или отмените изменения", "Apply or cancel your changes first")));
             return;
         }
         let r = (|| {
             let s = Session::open()?;
             let p = t.find(&s)?;
             let apps = if t == Target::Global { Vec::new() } else { s.apps(p)? };
-            Ok((settings::read_all(&s, p)?, apps))
+            Ok((settings::read_all(&s, p)?, apps, s.info(p)?.predefined))
         })();
-        if let Some((now, apps)) = self.report(r) {
+        if let Some((now, apps, predefined)) = self.report(r) {
             if let Target::Profile(n) = &t {
                 self.recent.retain(|x| x != n);
                 self.recent.insert(0, n.clone());
                 self.recent.truncate(12);
-                let _ = std::fs::create_dir_all(settings::data_dir());
-                let _ = std::fs::write(recent_file(), self.recent.join("\n"));
+                self.save_recent();
             }
-            (self.now, self.apps, self.target) = (now, apps, t);
+            (self.now, self.apps, self.predefined, self.target) = (now, apps, predefined, t);
+            self.row = None;
         }
     }
 
-    fn search(&mut self) {
-        let q = self.query.trim().to_lowercase();
-        self.hits.clear();
-        if q.is_empty() {
-            return;
+    pub fn open_program(&mut self) {
+        let first = self.recent.iter().find(|n| self.profiles.contains(n)).cloned();
+        match first.or_else(|| self.found.first().map(|p| p.profile.clone())) {
+            Some(n) => self.open(Target::Profile(n)),
+            None => self.choose_exe(),
         }
+    }
+
+    fn program(&self, profile: &str) -> Program {
+        match self.found.iter().find(|p| p.profile == profile) {
+            Some(p) => p.clone(),
+            None => Program { profile: profile.into(), exe: String::new() },
+        }
+    }
+
+    pub fn label_of(&self, profile: &str) -> String {
+        let mut p = self.program(profile);
+        if p.exe.is_empty() && self.apps.len() == 1 {
+            p.exe = self.apps[0].clone();
+        }
+        p.label()
+    }
+
+    pub fn search(&mut self) {
+        let q = self.query.trim().to_lowercase();
+        let mut hits: Vec<Program> = if self.only_found {
+            let known = self.recent.iter().filter(|n| self.profiles.contains(n));
+            let mut list: Vec<_> = known.map(|n| self.program(n)).collect();
+            list.extend(self.found.iter().filter(|p| !self.recent.contains(&p.profile)).cloned());
+            list.sort_by_key(|p| p.profile.to_lowercase());
+            list
+        } else {
+            self.profiles.iter().map(|n| self.program(n)).collect()
+        };
+        hits.retain(|p| p.label().to_lowercase().contains(&q));
         if q.ends_with(".exe") {
-            let found = Session::open().and_then(|s| match s.by_exe(&q)? {
+            let named = Session::open().and_then(|s| match s.by_exe(&q)? {
                 Some(p) => Ok(Some(s.info(p)?.name)),
                 None => Ok(None),
             });
-            self.hits.extend(found.ok().flatten());
+            if let Ok(Some(profile)) = named
+                && !hits.iter().any(|p| p.profile == profile)
+            {
+                hits.insert(0, Program { profile, exe: q });
+            }
         }
-        let hits: Vec<_> =
-            self.profiles.iter().filter(|n| n.to_lowercase().contains(&q)).take(MAX_HITS).cloned().collect();
-        self.hits.extend(hits);
-        self.hits.dedup();
+        self.hits = hits;
     }
 
     fn apply(&mut self) {
@@ -171,18 +225,30 @@ impl App {
         if let Some(now) = self.report(r) {
             self.now = now;
             self.edits.clear();
-            self.say(tr!("Применено и проверено. Если игра открыта, перезапусти её.", "Applied and verified. Restart the game if it is running."));
+            self.say(tr!(
+                "Применено и проверено. Если игра открыта, перезапустите её.",
+                "Applied and verified. Restart the game if it is running."
+            ));
         }
     }
 
-    fn edit(&mut self, i: usize, v: Option<u32>) {
-        let cur = self.now[i];
-        let own = cur.filter(|c| c.source == Source::Own).map(|c| c.value);
+    pub fn edit(&mut self, i: usize, v: Option<u32>) {
+        let own = self.now[i].filter(|c| c.source == Source::Own).map(|c| c.value);
         if v == own {
             self.edits.remove(&i);
         } else {
             self.edits.insert(i, v);
         }
+        self.status = None;
+    }
+
+    pub fn any_own(&self) -> bool {
+        self.now.iter().flatten().any(|v| v.source == Source::Own)
+    }
+
+    pub fn clear_own(&mut self) {
+        self.edits.clear();
+        (0..DEFS.len()).for_each(|i| self.edit(i, None));
     }
 
     fn load_monitors(&mut self) {
@@ -190,16 +256,33 @@ impl App {
         if let Some(m) = self.report(r) {
             self.monitors = m;
         }
+        let id = self.screen.map(|s| s.0);
+        let now = self.monitors.iter().find(|m| Some(m.id) == id).or(self.monitors.first());
+        self.screen = now.map(|m| (m.id, m.scaling));
+    }
+
+    pub fn screen_dirty(&self) -> bool {
+        self.screen.is_some_and(|(id, mode)| self.monitors.iter().any(|m| m.id == id && m.scaling != mode))
+    }
+
+    fn start_trial(&mut self) {
+        let Some((id, new)) = self.screen else { return };
+        let Some(old) = self.monitors.iter().find(|m| m.id == id).map(|m| m.scaling) else { return };
+        let r = display::set_scaling(id, new, display::TEMPORARY);
+        if self.report(r).is_some() {
+            self.trial = Some(Trial { id, old, new, until: Instant::now() + CONFIRM });
+        }
+        self.load_monitors();
     }
 
     fn end_trial(&mut self, keep: bool) {
-        if let Some(t) = self.trial.take() {
-            let r = display::set_scaling(t.id, if keep { t.new } else { t.old }, display::PERSIST);
+        if let Some(x) = self.trial.take() {
+            let r = display::set_scaling(x.id, if keep { x.new } else { x.old }, display::PERSIST);
             if self.report(r).is_some() {
-                self.say(crate::lang::t(if keep {
+                self.say(t(if keep {
                     ("Масштабирование сохранено", "Scaling saved")
                 } else {
-                    ("Вернул прежнее масштабирование", "Previous scaling restored")
+                    ("Возвращено прежнее масштабирование", "Previous scaling restored")
                 }));
             }
             self.load_monitors();
@@ -215,11 +298,11 @@ impl App {
         }
     }
 
-    fn color_dirty(&self) -> bool {
+    pub fn color_dirty(&self) -> bool {
         self.color.as_ref().is_some_and(|c| c.cur != c.start)
     }
 
-    fn load_color(&mut self, path: Option<&str>) {
+    pub fn load_color(&mut self, path: Option<&str>) {
         self.outputs = display::outputs();
         self.color = None;
         let pos = path.and_then(|p| self.outputs.iter().position(|o| o.path == p)).unwrap_or(0);
@@ -231,7 +314,7 @@ impl App {
         }
     }
 
-    fn color_move(&mut self, to: Color) {
+    pub fn color_move(&mut self, to: Color) {
         let Some(c) = &mut self.color else { return };
         match color::change(&c.out.gdi, &c.cur, &to) {
             Ok(()) => {
@@ -264,26 +347,47 @@ impl App {
         self.say(tr!("Цвет сохранён", "Color saved"));
     }
 
-    fn go(&mut self, page: Page) {
-        if self.page == page {
-            return;
+    fn dirty(&self) -> bool {
+        match self.page {
+            Page::Settings3d => !self.edits.is_empty(),
+            Page::Color => self.color_dirty(),
+            Page::Screen => self.screen_dirty(),
         }
+    }
+
+    fn show_page(&mut self, page: Page) {
         self.page = page;
+        self.tip = COLOR_TIP;
         match page {
-            Page::Screen => self.load_monitors(),
+            Page::Screen if !self.screen_dirty() => self.load_monitors(),
             Page::Color if !self.color_dirty() => self.load_color(None),
             _ => {}
         }
     }
 
-    fn go_target(&mut self, to: Target) {
-        self.page = Page::Settings3d;
-        if self.edits.is_empty() || self.target != to {
-            self.open(to);
+    fn go(&mut self, page: Page) {
+        if self.page != page {
+            self.back.push(self.page);
+            self.forward.clear();
+            self.show_page(page);
         }
     }
 
-    fn choose_exe(&mut self) {
+    fn step_back(&mut self) {
+        if let Some(page) = self.back.pop() {
+            self.forward.push(self.page);
+            self.show_page(page);
+        }
+    }
+
+    fn step_forward(&mut self) {
+        if let Some(page) = self.forward.pop() {
+            self.back.push(self.page);
+            self.show_page(page);
+        }
+    }
+
+    pub fn choose_exe(&mut self) {
         let Some(f) = rfd::FileDialog::new().add_filter(t(("Программы", "Programs")), &["exe"]).pick_file() else {
             return;
         };
@@ -292,442 +396,227 @@ impl App {
             if !self.profiles.contains(&n) {
                 self.reload_profiles();
             }
-            self.go_target(Target::Profile(n));
+            self.open(Target::Profile(n));
         }
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        let (mut page, mut target, mut english, mut choose) = (None, None, None, false);
-        egui::Panel::bottom("side-pages").frame(Frame::new()).show_separator_line(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui::divider(ui);
-            for (p, icon, x) in [
-                (Page::Color, ui::COLOR, ("Цвет", "Color")),
-                (Page::Screen, ui::SCREEN, ("Масштабирование", "Scaling")),
-                (Page::More, ui::GEAR, ("Ещё", "More")),
-            ] {
-                if ui::nav(ui, self.page == p, Lead::Icon(icon), t(x)) {
-                    page = Some(p);
+    fn remove(&mut self, name: &str) {
+        let r = settings::remove(name);
+        if self.report(r).is_some() {
+            self.edits.clear();
+            self.recent.retain(|n| n != name);
+            self.found.retain(|p| p.profile != name);
+            self.save_recent();
+            self.reload_profiles();
+            self.open(Target::Global);
+            self.say(tr!("Программа «{name}» удалена из списка", "“{name}” was removed from the list"));
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+            let dir = settings::data_dir().join("backups");
+            ui.menu_button(t(("Файл", "File")), |ui| {
+                ui.set_width(270.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if ui::item(ui, false, t(("Открыть папку с бэкапами", "Open the backup folder"))) {
+                    ui.close();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
                 }
+                if ui::item(ui, false, t(("Восстановить профили из файла…", "Restore profiles from a file…"))) {
+                    ui.close();
+                    self.restore = rfd::FileDialog::new()
+                        .add_filter(t(("Профили NVIDIA", "NVIDIA profiles")), &["nvdrs"])
+                        .set_directory(&dir)
+                        .pick_file();
+                }
+                if ui::item(ui, false, t(("Выход", "Exit"))) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button(t(("Рабочий стол", "Desktop")), |ui| {
+                ui.set_width(350.0);
+                let mut on = menu::installed();
+                let text = t(("Добавить контекстное меню рабочего стола", "Add Desktop Context Menu"));
+                if ui.checkbox(&mut on, text).changed() {
+                    match if on { menu::install() } else { menu::uninstall() } {
+                        Ok(()) => self.say(t(if on {
+                            ("Пункт добавлен в меню рабочего стола", "Added to the desktop menu")
+                        } else {
+                            ("Пункт убран из меню рабочего стола", "Removed from the desktop menu")
+                        })),
+                        Err(e) => self.status = Some((false, tr!("Меню: {e}", "Menu: {e}"))),
+                    }
+                }
+            });
+            ui.menu_button(t(("Справка", "Help")), |ui| {
+                ui.set_width(200.0);
+                if ui::item(ui, false, t(("Сведения о системе", "System Information"))) {
+                    ui.close();
+                    self.info = Some(programs::system());
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let now = usize::from(lang::en());
+                if let Some(i) = ui::segmented(ui, &["RU", "EN"], now).filter(|i| *i != now) {
+                    self.set_language(i == 1);
+                }
+            });
+        });
+    }
+
+    fn tool_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if ui::flat(ui, !self.back.is_empty(), ui::BACK, t(("Назад", "Back"))).clicked() {
+                self.step_back();
             }
-            ui.add_space(10.0);
-            let languages = [(0, "RU".to_string()), (1, "EN".to_string())];
-            english = ui::segmented(ui, &languages, Some(lang::en().into()), false);
+            let r = ui::flat(ui, !self.forward.is_empty(), ui::FORWARD, "");
+            if r.on_hover_text(t(("Вперёд", "Forward"))).clicked() {
+                self.step_forward();
+            }
+        });
+    }
+
+    fn tasks(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("system").frame(Frame::new()).show_separator_line(false).show(ui, |ui| {
+            if ui::flat(ui, true, ui::INFO, t(("Сведения о системе", "System Information"))).clicked() {
+                self.info = Some(programs::system());
+            }
         });
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let edit = egui::TextEdit::singleline(&mut self.query)
-                .prefix(RichText::new(ui::SEARCH).font(ui::glyph(13.0)).color(ui::MUTED))
-                .hint_text(t(("Найти игру или cs2.exe", "Find a game or cs2.exe")))
-                .background_color(ui::CARD)
-                .margin(egui::Margin::symmetric(10, 7))
-                .desired_width(f32::INFINITY);
-            if ui.add(edit).changed() {
-                self.search();
-            }
-            ui.add_space(8.0);
-            let on_3d = self.page == Page::Settings3d;
-            let global = on_3d && self.target == Target::Global;
-            if ui::nav(ui, global, Lead::Icon(ui::GLOBE), t(("Общие настройки", "Global settings"))) {
-                target = Some(Target::Global);
-            }
-            choose = ui::nav(ui, false, Lead::Icon(ui::ADD), t(("Выбрать .exe…", "Choose .exe…")));
-            let searching = !self.query.trim().is_empty();
-            let list = if searching { &self.hits } else { &self.recent };
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                ui::note(ui, &match (searching, list.len()) {
-                    (true, 0) => tr!("Ничего не найдено", "Nothing found"),
-                    (true, MAX_HITS..) => tr!("Первые {MAX_HITS}, уточни запрос", "First {MAX_HITS}, refine the search"),
-                    (true, n) => tr!("Найдено: {n}", "Found: {n}"),
-                    (false, 0) => tr!("Здесь появятся недавние игры", "Recent games will appear here"),
-                    (false, _) => tr!("Недавние", "Recent"),
-                });
-            });
+            ui::note(ui, t(("Выберите задание…", "Select a Task…")));
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for n in list {
-                    let on = on_3d && matches!(&self.target, Target::Profile(x) if x == n);
-                    let letter = n.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_ascii_uppercase();
-                    if ui::nav(ui, on, Lead::Letter(letter), n) {
-                        target = Some(Target::Profile(n.clone()));
-                    }
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui::group(ui, t(("Параметры 3D", "3D Settings")), &mut self.groups[0]);
+                if self.groups[0] {
+                    self.task(ui, Page::Settings3d);
                 }
-            });
-        });
-        if let Some(p) = page {
-            self.go(p);
-        }
-        if let Some(x) = target {
-            self.go_target(x);
-        }
-        if let Some(en) = english.map(|v| v == 1).filter(|en| *en != lang::en()) {
-            self.set_language(en);
-        }
-        if choose {
-            self.choose_exe();
-        }
-    }
-
-    fn row(&mut self, ui: &mut egui::Ui, i: usize) {
-        const CONTROL: f32 = 372.0;
-        let d = &DEFS[i];
-        let cur = self.now[i];
-        let edited = self.edits.get(&i).copied();
-        let global = self.target == Target::Global;
-        let as_global = t(("Как в общих", "Same as global"));
-        let inherit = match cur {
-            Some(c) if c.source == Source::Nvidia => {
-                format!("{}: {}", t(("От NVIDIA", "NVIDIA's choice")), d.label(c.value))
-            }
-            Some(c) if c.source == Source::Global => format!("{as_global}: {}", d.label(c.value)),
-            Some(_) if !global => as_global.to_string(),
-            _ => {
-                let name = if global { t(("По умолчанию", "Default")) } else { as_global };
-                self.defaults[i].map_or_else(|| name.to_string(), |v| format!("{name}: {}", d.label(v)))
-            }
-        };
-        let own = match edited {
-            Some(v) => v,
-            None => cur.filter(|c| c.source == Source::Own).map(|c| c.value),
-        };
-        let inherited = match cur {
-            Some(c) if c.source != Source::Own => Some(c.value),
-            Some(_) if !global => None,
-            _ => self.defaults[i],
-        };
-        let shown = own.or(inherited);
-        let mut hint = t(d.hint).to_string();
-        if own.is_none() && cur.is_some_and(|c| c.source == Source::Nvidia) {
-            hint.push_str(t((" Сейчас так решила NVIDIA.", " Currently NVIDIA's choice.")));
-        }
-
-        let mut pick = None;
-        ui::row(ui, CONTROL, t(d.name), edited.is_some(), &hint, |ui| {
-            let items: Vec<(u32, String)> = match &d.kind {
-                Kind::Choice(c) => c.iter().map(|(v, x)| (*v, t(*x).to_string())).collect(),
-                Kind::Aniso => [0, 2, 4, 8, 16].map(|v| (v, d.label(v))).to_vec(),
-                Kind::Latency => (0..3).map(|v| (v, d.label(v))).collect(),
-                Kind::Fps => vec![(0, d.label(0)), (1, t(("Лимит", "Limit")).to_string())],
-            };
-            let fps = matches!(d.kind, Kind::Fps);
-            if ui::segmented_width(ui, &items) <= CONTROL - 40.0 {
-                let on = if fps { shown.map(|v| v.min(1)) } else { shown };
-                pick = ui::segmented(ui, &items, on, own.is_some()).map(Some);
-                if fps && pick == Some(Some(1)) {
-                    pick = Some(Some(shown.filter(|v| *v > 0).unwrap_or(144)));
+                ui.add_space(4.0);
+                ui::group(ui, t(("Дисплей", "Display")), &mut self.groups[1]);
+                if self.groups[1] {
+                    windows_task(ui, ("Изменение разрешения", "Change resolution"), "ms-settings:display");
+                    self.task(ui, Page::Color);
+                    windows_task(ui, ("Поворот дисплея", "Rotate display"), "ms-settings:display");
+                    windows_task(ui, ("Настройка цифрового аудио", "Set up digital audio"), "ms-settings:sound");
+                    self.task(ui, Page::Screen);
+                    windows_task(ui, ("Установка нескольких дисплеев", "Set up multiple displays"), "ms-settings:display");
                 }
-            } else {
-                let text = match own {
-                    Some(v) => RichText::new(d.label(v)).color(ui::ACCENT_TEXT),
-                    None => RichText::new(&inherit).color(ui::MUTED),
-                };
-                egui::ComboBox::from_id_salt(("row", i)).width(290.0).truncate().selected_text(text).show_ui(ui, |ui| {
-                    if ui.selectable_label(own.is_none(), &inherit).clicked() {
-                        pick = Some(None);
-                    }
-                    for (v, x) in &items {
-                        if ui.selectable_label(own == Some(*v), x).clicked() {
-                            pick = Some(Some(*v));
-                        }
-                    }
-                });
-            }
-            if ui::icon_button(ui, own.is_some(), ui::UNDO, &inherit) {
-                pick = Some(None);
-            }
-            if let (true, Some(mut v)) = (fps, own.filter(|v| *v > 0))
-                && ui.add(egui::DragValue::new(&mut v).range(FPS_MIN..=FPS_MAX).suffix(" FPS")).changed()
-            {
-                pick = Some(Some(v));
-            }
-            if fps {
-                return;
-            }
-            match shown {
-                Some(v) if !items.iter().any(|x| x.0 == v) => ui::note(ui, &d.label(v)),
-                None => ui::note(ui, as_global),
-                _ => {}
-            }
-        });
-        if let Some(v) = pick {
-            self.edit(i, v);
-        }
-    }
-
-    fn page_3d(&mut self, ui: &mut egui::Ui) {
-        let n = self.edits.len();
-        if n > 0 {
-            let text = tr!("Не применено: {n}", "Not applied: {n}");
-            match action_bar(ui, &text, t(("Применить", "Apply"))) {
-                Some(true) => self.apply(),
-                Some(false) => {
-                    self.edits.clear();
-                    self.status = None;
-                }
-                None => {}
-            }
-        }
-        content().show(ui, |ui| {
-            let (title, about) = match &self.target {
-                Target::Global => (
-                    t(("Общие настройки", "Global settings")).to_string(),
-                    t((
-                        "Действуют на все игры, если у игры нет своего значения.",
-                        "Used by every game that has no value of its own.",
-                    ))
-                    .to_string(),
-                ),
-                Target::Profile(n) => (n.clone(), self.apps.join(", ")),
-            };
-            let any_own = self.now.iter().flatten().any(|v| v.source == Source::Own);
-            let hint = t((
-                "Уберёт все свои значения из этого списка. Нужно ещё нажать «Применить».",
-                "Removes all your values from this list. You still need to press “Apply”.",
-            ));
-            if header(ui, &title, &about, Some((any_own, t(DEFAULTS), hint))) {
-                self.edits.clear();
-                (0..DEFS.len()).for_each(|i| self.edit(i, None));
-            }
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for (name, rows) in GROUPS {
-                    ui::section(ui, t(*name));
-                    ui::card(ui, |ui| {
-                        for (k, i) in rows.iter().enumerate() {
-                            if k > 0 {
-                                ui::divider(ui);
-                            }
-                            self.row(ui, *i);
-                        }
-                    });
-                }
-                ui.add_space(24.0);
             });
         });
     }
 
-    fn page_screen(&mut self, ui: &mut egui::Ui) {
-        let mut pick = None;
-        content().show(ui, |ui| {
-            let about = t((
-                "Как видеокарта растягивает картинку, если разрешение игры меньше разрешения монитора.",
-                "How the GPU stretches the picture when a game runs below the monitor's resolution.",
-            ));
-            if header(ui, t(("Масштабирование", "Scaling")), about, Some((true, t(REFRESH), ""))) {
-                self.load_monitors();
-            }
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for m in &self.monitors {
-                    ui::section(ui, &m.name);
-                    ui::card(ui, |ui| {
-                        ui::note(ui, &format!(
-                            "{}×{}, {:.0} {}. {}: {}",
-                            m.width,
-                            m.height,
-                            m.refresh_mhz as f32 / 1000.0,
-                            t(("Гц", "Hz")),
-                            t(("Сейчас", "Now")),
-                            display::mode_name(m.scaling)
-                        ));
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            let w = (ui.available_width() - 30.0) / 4.0;
-                            for (v, x) in display::MODES {
-                                let aspect = m.width as f32 / m.height.max(1) as f32;
-                                let size = egui::vec2(w, 150.0);
-                                let on = fit(*v).is_some() && fit(*v) == fit(m.scaling);
-                                let shape = fit(*v).unwrap_or(Fit::Full);
-                                if ui::fit_tile(ui, size, aspect, shape, t(*x), on, *v == m.scaling) && *v != m.scaling {
-                                    pick = Some((m.id, m.scaling, *v));
-                                }
-                            }
-                        });
-                    });
-                }
-                ui.add_space(8.0);
-                ui::note(ui, t((
-                    "На рисунках игра 4:3 с кругом посередине. После выбора будет 15 секунд, чтобы подтвердить режим.",
-                    "The pictures show a 4:3 game with a circle in the middle. You get 15 seconds to confirm a new mode.",
-                )));
-                ui.add_space(24.0);
-            });
-        });
-        if let Some((id, old, new)) = pick {
-            let r = display::set_scaling(id, new, display::TEMPORARY);
-            if self.report(r).is_some() {
-                self.trial = Some(Trial { id, old, new, until: Instant::now() + CONFIRM });
-            }
-            self.load_monitors();
+    fn task(&mut self, ui: &mut egui::Ui, page: Page) {
+        if ui::task(ui, self.page == page, false, page.title()).clicked() {
+            self.go(page);
         }
     }
 
-    fn page_color(&mut self, ui: &mut egui::Ui) {
-        let dirty = self.color_dirty();
-        if dirty {
-            match action_bar(ui, t(("Цвет не сохранён", "Color is not saved")), t(("Сохранить", "Save"))) {
-                Some(true) => self.color_save(),
-                Some(false) => self.color_cancel(),
-                None => {}
-            }
-        }
-        let (mut open, mut to, mut reload) = (None, None, false);
-        content().show(ui, |ui| {
-            let about = t((
-                "Меняется сразу на экране. Без сохранения вернётся прежний цвет.",
-                "Changes show on screen at once. Without saving, the previous color comes back.",
-            ));
-            let title = t(("Цвет", "Color"));
-            let Some(c) = &self.color else {
-                reload = header(ui, title, about, Some((true, t(REFRESH), "")));
-                return;
-            };
-            if header(ui, title, about, Some((c.cur != NEUTRAL, t(DEFAULTS), ""))) {
-                to = Some(NEUTRAL);
-            }
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                ui.add_space(12.0);
-                let items: Vec<_> = self.outputs.iter().enumerate().map(|(i, o)| (i as u32, o.name.clone())).collect();
-                let now = self.outputs.iter().position(|o| o.path == c.out.path).map(|i| i as u32);
-                ui.add_enabled_ui(!dirty, |ui| {
-                    if ui::segmented_width(ui, &items) <= ui.available_width() {
-                        open = ui::segmented(ui, &items, now, false);
+    fn title_band(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
+            ui.label(RichText::new(self.page.icon()).font(ui::glyph(20.0)).color(p().accent));
+            ui.add_space(4.0);
+            ui.label(RichText::new(self.page.title()).heading());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.page != Page::Screen {
+                    let text = t(if ui.available_width() < 280.0 {
+                        ("Восстановить", "Restore")
                     } else {
-                        egui::ComboBox::from_id_salt("monitor").width(330.0).selected_text(&c.out.name).show_ui(ui, |ui| {
-                            for (i, name) in &items {
-                                if ui.selectable_label(now == Some(*i), name).clicked() {
-                                    open = Some(*i);
-                                }
-                            }
-                        });
-                    }
-                });
-                open = open.filter(|i| Some(*i) != now);
-
-                let mut v = c.cur;
-                ui::section(ui, t(("Драйвер NVIDIA", "NVIDIA driver")));
-                ui::card(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 12.0;
-                    let gray = Color32::from_gray(120);
-                    let vivid = Color32::from_rgb(255, 72, 40);
-                    let name = (("Насыщенность", "Digital vibrance"), ("Digital Vibrance", ""));
-                    color_row(ui, name, &mut v.vibrance, 0..=100, 50, "%", |x| gray.lerp_to_gamma(vivid, x));
-                    let name = (("Оттенок", "Hue"), ("", ""));
-                    color_row(ui, name, &mut v.hue, 0..=359, 0, "°", |x| Hsva::new(x, 0.72, 0.92, 1.0).into());
-                });
-                ui::section(ui, t(("Яркость и гамма", "Brightness and gamma")));
-                ui::card(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 12.0;
-                    let gray = |x: f32| Color32::from_gray((x.clamp(0.0, 1.0) * 255.0) as u8);
-                    let name = (("Яркость", "Brightness"), ("", ""));
-                    color_row(ui, name, &mut v.brightness, 0..=100, 50, "%", |x| gray(0.08 + x * 0.88));
-                    let name = (("Контрастность", "Contrast"), ("", ""));
-                    color_row(ui, name, &mut v.contrast, 0..=100, 50, "%", |x| {
-                        gray(0.5 + if (x * 24.0) as u32 % 2 == 0 { x * 0.45 } else { x * -0.45 })
+                        ("Восстановить значения по умолчанию", "Restore Defaults")
                     });
-                    let name = (("Гамма", "Gamma"), ("", ""));
-                    color_row(ui, name, &mut v.gamma, 30..=280, 100, "", |x| gray(0.4f32.powf(1.0 / (0.3 + x * 2.5))));
-                    ui::divider(ui);
-                    ui.horizontal(|ui| {
-                        ui::curve(ui, 132.0, &c.cur.ramp()[0]);
-                        ui.add_space(8.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            ui::note(ui, t((
-                                "Проверка: все ступени должны различаться, и светлые, и тёмные.",
-                                "Check: every step should be visible, both light and dark.",
-                            )));
-                            let steps: Vec<_> = (0..12).map(|i| gray(i as f32 / 11.0)).collect();
-                            ui::patches(ui, 30.0, &steps);
-                            let dark: Vec<_> = (0..12).map(|i| Color32::from_gray(i * 5)).collect();
-                            ui::patches(ui, 30.0, &dark);
-                            let hues: Vec<_> = (0..12).map(|i| Hsva::new(i as f32 / 12.0, 0.6, 0.85, 1.0).into()).collect();
-                            ui::patches(ui, 30.0, &hues);
-                        });
-                    });
-                });
-                ui.add_space(12.0);
-                ui::card(ui, |ui| {
-                    let text = t(("Возвращать сохранённый цвет при входе в Windows", "Re-apply the saved color at Windows sign-in"));
+                    let r = ui::flat(ui, self.can_restore(), ui::UNDO, text);
                     let hint = t((
-                        "Без этого яркость, контрастность и гамма сбросятся после перезагрузки.",
-                        "Without it brightness, contrast and gamma are lost after a restart.",
+                        "Вернёт стандартные значения. Нужно ещё нажать «Применить».",
+                        "Brings the default values back. You still need to press “Apply”.",
                     ));
-                    ui::row(ui, 60.0, text, false, hint, |ui| {
-                        let mut on = color::autostart();
-                        if ui::toggle(ui, &mut on, text)
-                            && let Err(e) = color::set_autostart(on)
-                        {
-                            self.status = Some((false, e.to_string()));
-                        }
-                    });
-                });
-                ui.add_space(24.0);
-                if v != c.cur {
-                    to = Some(v);
+                    if r.on_hover_text(hint).clicked() {
+                        self.restore_page();
+                    }
                 }
             });
         });
-        if reload {
-            self.load_color(None);
-        }
-        if let Some(path) = open.and_then(|i| self.outputs.get(i as usize)).map(|o| o.path.clone()) {
-            self.load_color(Some(&path));
-        }
-        if let Some(v) = to {
-            self.color_move(v);
+    }
+
+    fn help_panel(&self, ui: &mut egui::Ui) {
+        let (about, usage) = self.help();
+        ui.set_min_height(84.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (name, text) in [
+            (("Описание:", "Description:"), about),
+            (("Типичные ситуации применения:", "Typical usage scenarios:"), usage),
+        ] {
+            ui.label(RichText::new(t(name)).font(ui::semibold(12.5)));
+            ui::note(ui, text);
+            ui.add_space(5.0);
         }
     }
 
-    fn page_more(&mut self, ui: &mut egui::Ui) {
-        content().show(ui, |ui| {
-            header(ui, t(("Ещё", "More")), "", None);
-            ui.add_space(12.0);
-            ui::card(ui, |ui| {
-                let name = t(("Меню рабочего стола", "Desktop menu"));
-                let hint = t((
-                    "Открывать панель правой кнопкой мыши по рабочему столу.",
-                    "Open the panel from the desktop right-click menu.",
-                ));
-                ui::row(ui, 60.0, name, false, hint, |ui| {
-                    let mut on = menu::installed();
-                    if ui::toggle(ui, &mut on, name) {
-                        match if on { menu::install() } else { menu::uninstall() } {
-                            Ok(()) => self.say(t(if on {
-                                ("Пункт добавлен", "Menu entry added")
-                            } else {
-                                ("Пункт убран", "Menu entry removed")
-                            })),
-                            Err(e) => self.status = Some((false, tr!("Меню: {e}", "Menu: {e}"))),
-                        }
-                    }
-                });
-                ui::divider(ui);
-                let hint = t((
-                    "Перед первым изменением панель сохраняет все профили драйвера в файл.",
-                    "Before the first change the panel saves all driver profiles to a file.",
-                ));
-                let dir = settings::data_dir().join("backups");
-                ui::row(ui, 350.0, t(("Бэкапы", "Backups")), false, hint, |ui| {
-                    if ui.button(t(("Восстановить из файла…", "Restore from file…"))).clicked() {
-                        self.restore = rfd::FileDialog::new()
-                            .add_filter(t(("Профили NVIDIA", "NVIDIA profiles")), &["nvdrs"])
-                            .set_directory(&dir)
-                            .pick_file();
-                    }
-                    if ui.button(t(("Открыть папку", "Open folder"))).clicked() {
-                        let _ = std::fs::create_dir_all(&dir);
-                        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-                    }
-                });
+    fn action_bar(&mut self, ui: &mut egui::Ui) {
+        let dirty = self.dirty();
+        let mut answer = None;
+        ui.horizontal(|ui| {
+            ui.set_min_height(32.0);
+            let w = ui.available_width() - 230.0;
+            ui.allocate_ui_with_layout(egui::vec2(w, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_width(w);
+                self.status_text(ui, dirty);
             });
-            ui.add_space(12.0);
-            let version = env!("CARGO_PKG_VERSION");
-            ui::note(ui, &tr!(
-                "NvPanel {version}. Неофициальная программа, не связана с NVIDIA.",
-                "NvPanel {version}. Unofficial, not affiliated with NVIDIA."
-            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(dirty, egui::Button::new(t(CANCEL))).clicked() {
+                    answer = Some(false);
+                }
+                if ui::primary(ui, dirty, t(APPLY)).clicked() {
+                    answer = Some(true);
+                }
+            });
         });
+        match (self.page, answer) {
+            (Page::Settings3d, Some(true)) => self.apply(),
+            (Page::Settings3d, Some(false)) => {
+                self.edits.clear();
+                self.status = None;
+            }
+            (Page::Color, Some(true)) => self.color_save(),
+            (Page::Color, Some(false)) => self.color_cancel(),
+            (Page::Screen, Some(true)) => self.start_trial(),
+            (Page::Screen, Some(false)) => self.load_monitors(),
+            _ => {}
+        }
+    }
+
+    fn status_text(&mut self, ui: &mut egui::Ui, dirty: bool) {
+        const SHOW: f64 = 6.0;
+        let now = ui.input(|i| i.time);
+        if let Some((ok, text)) = self.status.clone() {
+            let since = match &self.status_since {
+                Some((old, at)) if *old == text => *at,
+                _ => now,
+            };
+            self.status_since = Some((text.clone(), since));
+            if ok && now - since > SHOW {
+                self.status = None;
+            } else {
+                if ok {
+                    ui.ctx().request_repaint_after(Duration::from_secs_f64(SHOW - (now - since) + 0.1));
+                }
+                let (icon, color) = if ok { (ui::CHECK, p().accent) } else { (ui::WARN, p().bad) };
+                ui.label(RichText::new(icon).font(ui::glyph(14.0)).color(color));
+                ui.add(egui::Label::new(RichText::new(text).color(if ok { p().text } else { p().bad })).wrap());
+                return;
+            }
+        }
+        self.status_since = None;
+        if dirty {
+            let n = self.edits.len();
+            ui.label(RichText::new(match self.page {
+                Page::Settings3d => tr!("Изменено параметров: {n}", "Settings changed: {n}"),
+                Page::Color => tr!("Цвет изменён", "Color changed"),
+                Page::Screen => tr!("Масштабирование изменено", "Scaling changed"),
+            }).color(p().muted));
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -735,11 +624,15 @@ impl App {
             let left = x.until.saturating_duration_since(Instant::now());
             let mut answer = left.is_zero().then_some(false);
             dialog("trial").show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.heading(t(("Оставить такое масштабирование?", "Keep this scaling?")));
+                ui.set_width(400.0);
+                ui.heading(t(("Применить изменения", "Apply Changes")));
+                ui.label(t((
+                    "Конфигурация вашего рабочего стола изменилась. Сохранить эти изменения?",
+                    "Your desktop configuration has changed. Would you like to keep these changes?",
+                )));
                 let secs = left.as_secs() + 1;
-                ui::note(ui, &tr!("Верну прежнее через {secs} с", "Reverting in {secs} s"));
-                answer = answer.or(answers(ui, t(("Оставить", "Keep")), t(("Вернуть", "Revert"))));
+                ui::note(ui, &tr!("Восстановление через {secs} сек.", "Reverting in {secs} seconds."));
+                answer = answer.or(answers(ui, t(YES), t(NO)));
             });
             ctx.request_repaint_after(Duration::from_millis(200));
             if let Some(keep) = answer {
@@ -752,8 +645,8 @@ impl App {
                 ui.set_width(440.0);
                 ui.heading(t(("Восстановить профили?", "Restore the profiles?")));
                 ui.label(t((
-                    "Настройки всех игр и общие заменятся на сохранённые в файле:",
-                    "Global and per-game settings will be replaced with the ones in this file:",
+                    "Глобальные и программные настройки заменятся на сохранённые в файле:",
+                    "Global and program settings will be replaced with the ones in this file:",
                 )));
                 ui::note(ui, &f.display().to_string());
                 answer = answers(ui, t(("Восстановить", "Restore")), t(CANCEL));
@@ -771,118 +664,86 @@ impl App {
                 }
             }
         }
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        const SHOW: f64 = 6.0;
-        let now = ui.input(|i| i.time);
-        let Some((ok, text)) = self.status.clone() else {
-            self.status_since = None;
-            return;
-        };
-        let since = match &self.status_since {
-            Some((old, at)) if *old == text => *at,
-            _ => now,
-        };
-        self.status_since = Some((text.clone(), since));
-        if ok && now - since > SHOW {
-            self.status = None;
-            return;
-        }
-        if ok {
-            ui.ctx().request_repaint_after(Duration::from_secs_f64(SHOW - (now - since) + 0.1));
-        }
-        let frame = Frame::new().fill(ui::BG).inner_margin(egui::Margin::symmetric(28, 10));
-        egui::Panel::bottom("status").frame(frame).show_separator_line(false).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (icon, color) = if ok { (ui::CHECK, ui::ACCENT) } else { (ui::WARN, ui::BAD) };
-                ui.label(RichText::new(icon).font(ui::glyph(14.0)).color(color));
-                ui.add(egui::Label::new(RichText::new(text).color(if ok { ui::TEXT } else { ui::BAD })).wrap());
+        if let Some(name) = self.removing.clone() {
+            let mut answer = None;
+            dialog("remove").show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading(tr!("Удалить «{name}» из списка программ?", "Remove “{name}” from the program list?"));
+                ui::note(ui, t((
+                    "Её настройки 3D пропадут. Сама программа останется на компьютере.",
+                    "Its 3D settings will be lost. The program itself stays on the computer.",
+                )));
+                answer = answers(ui, t(("Удалить", "Remove")), t(CANCEL));
             });
-        });
+            if let Some(yes) = answer {
+                self.removing = None;
+                if yes {
+                    self.remove(&name);
+                }
+            }
+        }
+        if let Some(info) = &self.info {
+            let mut close = false;
+            let modal = dialog("info").show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.heading(t(("Сведения о системе", "System Information")));
+                ui.add_space(6.0);
+                egui::Grid::new("info").num_columns(2).spacing([22.0, 2.0]).show(ui, |ui| {
+                    for (name, value) in info {
+                        ui.label(RichText::new(t(*name)).color(p().muted));
+                        ui.label(value);
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(4.0);
+                let version = env!("CARGO_PKG_VERSION");
+                ui::note(ui, &tr!(
+                    "NvPanel {version}. Неофициальная программа, не связана с NVIDIA.",
+                    "NvPanel {version}. Unofficial, not affiliated with NVIDIA."
+                ));
+                ui.add_space(8.0);
+                close = ui.button(t(("Закрыть", "Close"))).clicked();
+            });
+            if close || modal.should_close() {
+                self.info = None;
+            }
+        }
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
-        let frame = Frame::new().fill(ui::SIDE).inner_margin(egui::Margin::symmetric(10, 14));
-        egui::Panel::left("side").exact_size(240.0).resizable(false).frame(frame).show_separator_line(false).show(ui, |ui| {
-            self.sidebar(ui);
-        });
-        self.status_bar(ui);
-        match self.page {
-            Page::Settings3d => self.page_3d(ui),
-            Page::Color => self.page_color(ui),
-            Page::Screen => self.page_screen(ui),
-            Page::More => self.page_more(ui),
+        ui::sync(ui.ctx());
+        let bar = |fill, x, y| Frame::new().fill(fill).inner_margin(Margin::symmetric(x, y));
+        egui::Panel::top("menu").frame(bar(p().side, 6, 3)).show_separator_line(false).show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::top("tools").frame(bar(p().side, 8, 3)).show(ui, |ui| self.tool_bar(ui));
+        let side = egui::Panel::left("tasks").exact_size(264.0).resizable(false);
+        side.frame(bar(p().side, 10, 12)).show(ui, |ui| self.tasks(ui));
+        egui::Panel::bottom("actions").frame(bar(p().bg, 24, 9)).show(ui, |ui| self.action_bar(ui));
+        if ui.available_height() > 560.0 {
+            egui::Panel::bottom("help").frame(bar(p().bg, 24, 10)).show(ui, |ui| self.help_panel(ui));
         }
+        let title = egui::Panel::top("title").frame(bar(p().band, 24, 9)).show_separator_line(false);
+        title.show(ui, |ui| self.title_band(ui));
+        let margin = Margin { left: 24, right: 24, top: 12, bottom: 0 };
+        let content = egui::CentralPanel::default().frame(Frame::new().fill(p().bg).inner_margin(margin));
+        content.show(ui, |ui| self.page(ui));
         let ctx = ui.ctx().clone();
         self.dialogs(&ctx);
     }
 }
 
-fn fit(mode: u32) -> Option<Fit> {
-    match mode {
-        1 | 2 => Some(Fit::Full),
-        5 | 6 => Some(Fit::Aspect),
-        3 | 7 => Some(Fit::Center),
-        8 => Some(Fit::Integer),
-        _ => None,
+fn windows_task(ui: &mut egui::Ui, name: Text, uri: &str) {
+    let hint = t(("Откроется в параметрах Windows", "Opens in Windows Settings"));
+    if ui::task(ui, false, true, t(name)).on_hover_text(hint).clicked() {
+        let _ = std::process::Command::new("explorer").arg(uri).spawn();
     }
-}
-
-fn content() -> egui::CentralPanel {
-    let margin = egui::Margin { left: 28, right: 28, top: 22, bottom: 0 };
-    egui::CentralPanel::default().frame(Frame::new().fill(ui::BG).inner_margin(margin))
-}
-
-fn header(ui: &mut egui::Ui, title: &str, about: &str, button: Option<(bool, &str, &str)>) -> bool {
-    let mut clicked = false;
-    ui.horizontal_top(|ui| {
-        let w = ui.available_width() - if button.is_some() { 190.0 } else { 8.0 };
-        ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_width(w);
-            ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
-            if !about.is_empty() {
-                ui::note(ui, about);
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            if let Some((enabled, text, hint)) = button {
-                let mut r = ui.add_enabled(enabled, egui::Button::new(text));
-                if !hint.is_empty() {
-                    r = r.on_hover_text(hint);
-                }
-                clicked = r.clicked();
-            }
-        });
-    });
-    clicked
-}
-
-fn action_bar(ui: &mut egui::Ui, text: &str, yes: &str) -> Option<bool> {
-    let mut answer = None;
-    let frame = Frame::new().fill(ui::CARD).inner_margin(egui::Margin::symmetric(28, 12));
-    egui::Panel::bottom("actions").frame(frame).show_separator_line(false).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(text).color(ui::ACCENT_TEXT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui::primary(ui, true, yes).clicked() {
-                    answer = Some(true);
-                }
-                if ui.button(t(CANCEL)).clicked() {
-                    answer = Some(false);
-                }
-            });
-        });
-    });
-    answer
 }
 
 fn dialog(id: &str) -> egui::Modal {
     let frame = Frame::new()
-        .fill(ui::CARD)
-        .stroke(egui::Stroke::new(1.0, ui::HOVER))
-        .corner_radius(12)
-        .inner_margin(egui::Margin::same(24));
+        .fill(p().card)
+        .stroke(egui::Stroke::new(1.0, p().hover))
+        .corner_radius(10)
+        .inner_margin(Margin::same(22));
     egui::Modal::new(egui::Id::unique(id)).frame(frame)
 }
 
@@ -898,40 +759,6 @@ fn answers(ui: &mut egui::Ui, yes: &str, no: &str) -> Option<bool> {
         }
     });
     answer
-}
-
-fn color_row(
-    ui: &mut egui::Ui,
-    (name, about): (lang::Text, lang::Text),
-    v: &mut i32,
-    range: RangeInclusive<i32>,
-    neutral: i32,
-    unit: &str,
-    track: impl Fn(f32) -> Color32,
-) {
-    ui.horizontal(|ui| {
-        let h = if t(about).is_empty() { 20.0 } else { 38.0 };
-        ui.allocate_ui_with_layout(egui::vec2(150.0, h), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_width(150.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(t(name));
-            if !t(about).is_empty() {
-                ui::note(ui, t(about));
-            }
-        });
-        let w = ui.available_width() - 72.0 - 28.0 - 16.0;
-        ui::slider(ui, w, v, range.clone(), neutral, t(name), track);
-        let mut number = egui::DragValue::new(v).range(range).suffix(unit);
-        if unit.is_empty() {
-            number = number
-                .custom_formatter(|n, _| format!("{:.2}", n / 100.0))
-                .custom_parser(|s| s.replace(',', ".").parse::<f64>().ok().map(|n| n * 100.0));
-        }
-        ui.add_sized([72.0, 28.0], number);
-        if ui::icon_button(ui, *v != neutral, ui::UNDO, t(("Вернуть стандартное", "Reset"))) {
-            *v = neutral;
-        }
-    });
 }
 
 impl eframe::App for App {

@@ -6,6 +6,8 @@ mod display;
 mod lang;
 mod menu;
 mod nvapi;
+mod pages;
+mod programs;
 mod settings;
 mod ui;
 
@@ -42,8 +44,8 @@ fn main() -> eframe::Result {
     let icon = egui::IconData { rgba: menu::icon_rgba(), width: size, height: size };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1080.0, 800.0])
-            .with_min_inner_size([900.0, 560.0])
+            .with_inner_size([1120.0, 860.0])
+            .with_min_inner_size([960.0, 640.0])
             .with_icon(icon),
         ..Default::default()
     };

@@ -1,4 +1,4 @@
-use crate::lang::{t, tr, Text};
+use crate::lang::{t, tr};
 use crate::nvapi::{initialize, nvcall, Buf, Error, Res};
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -12,25 +12,19 @@ const DETAILS: usize = 128;
 pub const TEMPORARY: u32 = 0;
 pub const PERSIST: u32 = 2;
 
-pub const MODES: &[(u32, Text)] = &[
-    (2, ("Во весь экран", "Full-screen")),
-    (5, ("Сохранять пропорции", "Aspect ratio")),
-    (3, ("Без масштабирования", "No scaling")),
-    (8, ("Целочисленное", "Integer")),
-];
-
 pub fn mode_name(v: u32) -> String {
-    let s = match v {
+    t(match v {
         0 => ("По умолчанию", "Default"),
-        1 => ("Во весь экран (без принуждения)", "Full-screen (not forced)"),
-        6 => ("Сохранять пропорции (без принуждения)", "Aspect ratio (not forced)"),
-        7 => ("Без масштабирования (без принуждения)", "No scaling (not forced)"),
-        _ => match MODES.iter().find(|m| m.0 == v) {
-            Some(m) => m.1,
-            None => return tr!("другое ({v})", "other ({v})"),
-        },
-    };
-    t(s).into()
+        1 => ("Во весь экран (на выбор драйвера)", "Full-screen (driver's choice)"),
+        2 => ("Во весь экран (ГП)", "Full-screen (GPU)"),
+        3 => ("Не выполнять масштабирование (ГП)", "No scaling (GPU)"),
+        5 => ("Формат изображения (ГП)", "Aspect ratio (GPU)"),
+        6 => ("Формат изображения (на выбор драйвера)", "Aspect ratio (driver's choice)"),
+        7 => ("Не выполнять масштабирование (на выбор драйвера)", "No scaling (driver's choice)"),
+        8 => ("Целочисленное масштабирование", "Integer scaling"),
+        _ => return tr!("другое ({v})", "other ({v})"),
+    })
+    .into()
 }
 
 #[derive(Clone, Debug)]
