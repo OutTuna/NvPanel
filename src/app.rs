@@ -1,4 +1,5 @@
 use crate::color::{self, Color};
+use crate::custom::{self, Custom};
 use crate::desk::Desk;
 use crate::desktop::{How, Layout, Setup};
 use crate::display::{self, Monitor, Output};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 
 const CONFIRM: Duration = Duration::from_secs(15);
 const APPLY: Text = ("Применить", "Apply");
-const CANCEL: Text = ("Отмена", "Cancel");
+pub const CANCEL: Text = ("Отмена", "Cancel");
 const YES: Text = ("Да", "Yes");
 const NO: Text = ("Нет", "No");
 
@@ -69,6 +70,7 @@ pub enum Change {
     Setup { gdi: String, old: Setup, new: Setup },
     Signal { id: u32, old: Signal, new: Signal },
     Layout { old: Layout, new: Layout },
+    Custom { id: u32, old: Option<Custom>, new: Custom },
 }
 
 impl Change {
@@ -83,6 +85,17 @@ impl Change {
             }
             Change::Signal { id, old, new } => signal::write(*id, if forward { *new } else { *old }),
             Change::Layout { old, new } => (if forward { new } else { old }).apply(how),
+            Change::Custom { id, new, .. } if forward && how == How::Try => custom::attempt(*id, new),
+            Change::Custom { id, old, new } if forward => {
+                let kept = custom::keep(*id);
+                custom::undo(*id)?;
+                kept?;
+                match old {
+                    Some(old) if !old.same(new) => custom::delete(*id, old),
+                    _ => Ok(()),
+                }
+            }
+            Change::Custom { id, .. } => custom::undo(*id),
         }
     }
 }
@@ -366,7 +379,7 @@ impl App {
         old.map(|old| Change::Scaling { id, old, new }).into_iter().collect()
     }
 
-    fn start_trial(&mut self, list: Vec<Change>) {
+    pub fn start_trial(&mut self, list: Vec<Change>) {
         for (i, c) in list.iter().enumerate() {
             if let Err(e) = c.run(true, How::Try) {
                 list[..i].iter().rev().for_each(|c| drop(c.run(false, How::Save)));
@@ -396,6 +409,15 @@ impl App {
             }));
         }
         self.reload_page();
+        let added = x.list.iter().find_map(|c| if let Change::Custom { new, .. } = c { Some(*new) } else { None });
+        if let Some(new) = added.filter(|_| keep && self.status.as_ref().is_some_and(|s| s.0)) {
+            self.desk.maker = None;
+            self.desk.prefer(new.size(), new.hz());
+            self.say(t((
+                "Разрешение добавлено. Нажмите «Применить», чтобы включить его.",
+                "The resolution was added. Press “Apply” to switch to it.",
+            )));
+        }
     }
 
     fn reload_page(&mut self) {
@@ -641,7 +663,8 @@ impl App {
     fn heading(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.set_min_height(36.0);
-            let restores = matches!(self.page, Page::Settings3d | Page::Color);
+            let restores =
+                matches!(self.page, Page::Settings3d | Page::Color | Page::VideoColor | Page::VideoImage);
             let room = ui.available_width() - if restores { 170.0 } else { 0.0 };
             let size = if self.page.title().chars().count() as f32 * 13.5 > room { 20.0 } else { 25.0 };
             ui.label(RichText::new(self.page.title()).font(ui::title(size)));
@@ -710,7 +733,8 @@ impl App {
                     }
                 }
             });
-        });        match (self.page, answer) {
+        });
+        match (self.page, answer) {
             (_, None) => {}
             (Page::Settings3d, Some(true)) => self.apply(),
             (Page::Settings3d, Some(false)) => {
@@ -725,6 +749,9 @@ impl App {
                 let r = self.desk.apply(page);
                 match self.report(r) {
                     Some(list) if !list.is_empty() => self.start_trial(list),
+                    Some(_) if matches!(page, Page::VideoColor | Page::VideoImage) => {
+                        self.say(t(("Настройки видео сохранены", "Video settings saved")));
+                    }
                     Some(_) => self.say_applied(),
                     None => {}
                 }
@@ -757,13 +784,22 @@ impl App {
         if let Some(x) = &self.trial {
             let left = x.until.saturating_duration_since(Instant::now());
             let mut answer = left.is_zero().then_some(false);
+            let custom = x.list.iter().any(|c| matches!(c, Change::Custom { .. }));
             dialog("trial").show(ctx, |ui| {
                 ui.set_width(400.0);
-                ui.heading(t(("Применить изменения", "Apply Changes")));
-                ui.label(t((
-                    "Конфигурация вашего рабочего стола изменилась. Сохранить эти изменения?",
-                    "Your desktop configuration has changed. Would you like to keep these changes?",
-                )));
+                if custom {
+                    ui.heading(t(("Проверка разрешения", "Custom Resolution Test")));
+                    ui.label(t((
+                        "Картинка в порядке? Сохранить это пользовательское разрешение?",
+                        "Does the picture look right? Save this custom resolution?",
+                    )));
+                } else {
+                    ui.heading(t(("Применить изменения", "Apply Changes")));
+                    ui.label(t((
+                        "Конфигурация вашего рабочего стола изменилась. Сохранить эти изменения?",
+                        "Your desktop configuration has changed. Would you like to keep these changes?",
+                    )));
+                }
                 let secs = left.as_secs() + 1;
                 ui::note(ui, &tr!("Восстановление через {secs} сек.", "Reverting in {secs} seconds."));
                 answer = answer.or(answers(ui, t(YES), t(NO)));
@@ -772,6 +808,8 @@ impl App {
             if let Some(keep) = answer {
                 self.end_trial(keep);
             }
+        } else {
+            self.maker_dialog(ctx);
         }
         if let Some(f) = self.restore.clone() {
             let mut answer = None;
@@ -884,7 +922,7 @@ impl App {
     }
 }
 
-fn dialog(id: &str) -> egui::Modal {
+pub fn dialog(id: &str) -> egui::Modal {
     let frame = Frame::new()
         .fill(p().card)
         .stroke(Stroke::new(1.0, p().edge))
@@ -899,7 +937,7 @@ fn dialog(id: &str) -> egui::Modal {
     egui::Modal::new(egui::Id::unique(id)).frame(frame)
 }
 
-fn answers(ui: &mut egui::Ui, yes: &str, no: &str) -> Option<bool> {
+pub fn answers(ui: &mut egui::Ui, yes: &str, no: &str) -> Option<bool> {
     let mut answer = None;
     ui.add_space(14.0);
     ui.horizontal(|ui| {
@@ -921,5 +959,6 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.end_trial(false);
         self.color_cancel();
+        self.desk.film = None;
     }
 }

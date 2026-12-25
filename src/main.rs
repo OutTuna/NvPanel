@@ -2,10 +2,14 @@
 
 mod app;
 mod color;
+mod custom;
 mod desk;
 mod desktop;
 mod display;
+mod driver;
+mod film;
 mod lang;
+mod logo;
 mod menu;
 mod nvapi;
 mod pages;
@@ -13,7 +17,9 @@ mod programs;
 mod scene;
 mod settings;
 mod signal;
+mod sizes;
 mod ui;
+mod video;
 
 use eframe::egui;
 

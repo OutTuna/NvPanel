@@ -88,8 +88,14 @@ impl Page {
                 "Какие дисплеи включены, как они стоят и какой из них основной.",
                 "Which displays are on, how they are arranged and which one is primary.",
             ),
-            Page::VideoColor => ("Яркость и насыщенность видео.", "Brightness and saturation of video."),
-            Page::VideoImage => ("Резкость и подавление шума в видео.", "Sharpness and noise reduction in video."),
+            Page::VideoColor => (
+                "Меняет только видео в плеере и браузере. Рабочий стол и игры остаются прежними.",
+                "Changes only video in players and browsers. The desktop and games stay as they are.",
+            ),
+            Page::VideoImage => (
+                "Резкость, подавление шума и увеличение видео в плеере и браузере.",
+                "Sharpness, noise reduction and upscaling of video in players and browsers.",
+            ),
         })
     }
 }
@@ -127,6 +133,16 @@ const TABLE_HELP: (Text, Text) = (
     ),
     ("Точкой слева отмечено то, что задано вручную.", "A dot on the left marks values that were set by hand."),
 );
+const VIDEO_HELP: (Text, Text) = (
+    (
+        "Включите видео и меняйте настройки, результат виден сразу. Без «Применить» всё вернётся.",
+        "Play a video while you adjust, the result shows at once. Without “Apply” everything goes back.",
+    ),
+    (
+        "Видео слишком тёмное, блёклое или шумное. Работает, если видео обрабатывает видеокарта NVIDIA.",
+        "Video is too dark, pale or noisy. It works when the NVIDIA card processes the video.",
+    ),
+);
 const NOTHING: (Text, Text) = (("", ""), ("", ""));
 
 impl App {
@@ -138,6 +154,8 @@ impl App {
                 None => TABLE_HELP,
             },
             Page::Color => self.tip,
+            Page::VideoColor | Page::VideoImage if self.tip != COLOR_TIP => self.tip,
+            Page::VideoColor | Page::VideoImage => VIDEO_HELP,
             Page::Gsync => (GSYNC.hint, GSYNC.usage),
             Page::Preview => (
                 (
@@ -188,7 +206,7 @@ impl App {
                 ),
                 ("Курсор уходит не в ту сторону.", "The cursor leaves on the wrong side."),
             ),
-            Page::VideoColor | Page::VideoImage => NOTHING,
+
             Page::Screen => match self.screen.and_then(|s| fit_of(s.1)) {
                 Some(Fit::Aspect) => (
                     (
@@ -240,7 +258,8 @@ impl App {
             Page::Screen => self.page_screen(ui),
             Page::Gsync => self.page_gsync(ui),
             Page::Multi => self.page_multi(ui),
-            Page::VideoColor | Page::VideoImage => self.page_video(ui),
+            Page::VideoColor => self.page_video_color(ui),
+            Page::VideoImage => self.page_video_image(ui),
         }
     }
 
@@ -613,16 +632,16 @@ impl App {
 
 const NAME: f32 = 172.0;
 
-struct ColorRow {
-    name: Text,
-    range: RangeInclusive<i32>,
-    neutral: i32,
-    unit: &'static str,
-    about: Text,
-    usage: Text,
+pub struct ColorRow {
+    pub name: Text,
+    pub range: RangeInclusive<i32>,
+    pub neutral: i32,
+    pub unit: &'static str,
+    pub about: Text,
+    pub usage: Text,
 }
 
-const COLORS: &[ColorRow] = &[
+pub const COLORS: &[ColorRow] = &[
     ColorRow {
         name: ("Яркость:", "Brightness:"),
         range: 0..=100,
@@ -677,7 +696,7 @@ pub const COLOR_TIP: (Text, Text) = (
 );
 
 impl ColorRow {
-    fn show(&self, ui: &mut egui::Ui, tip: &mut (Text, Text), v: &mut i32, track: Option<&dyn Fn(f32) -> Color32>) {
+    pub fn show(&self, ui: &mut egui::Ui, tip: &mut (Text, Text), v: &mut i32, track: Option<&dyn Fn(f32) -> Color32>) {
         let r = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let left = egui::Layout::left_to_right(egui::Align::Center);
@@ -709,6 +728,7 @@ impl App {
         match self.page {
             Page::Settings3d => self.any_own(),
             Page::Color => self.color.as_ref().is_some_and(|c| c.cur != NEUTRAL),
+            Page::VideoColor | Page::VideoImage => self.desk.film.as_ref().is_some_and(|f| !f.neutral()),
             _ => false,
         }
     }
@@ -717,6 +737,7 @@ impl App {
         match self.page {
             Page::Settings3d => self.clear_own(),
             Page::Color => self.color_move(Color { ..NEUTRAL }),
+            Page::VideoColor | Page::VideoImage => self.turn_film(crate::video::NEUTRAL),
             _ => {}
         }
     }

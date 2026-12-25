@@ -1,11 +1,15 @@
 use crate::app::{App, Change, Page};
+use crate::custom::{self, Custom};
 use crate::desktop::{self, Layout, Mode, Place, Setup};
 use crate::display::{self, Output};
 use crate::lang::{t, tr, Text};
 use crate::nvapi::{Res, Source};
-use crate::scene;
+use crate::film::Film;
+use crate::logo::{self, Logo};
+use crate::scene::{self, Stage};
 use crate::settings::{self, Target, AA_LEVEL, AA_MODE, DEFS, GSYNC, PHYSX_SHOWN};
 use crate::signal::{self, Signal, Sync, DEPTHS, FORMATS, RANGES};
+use crate::sizes::Maker;
 use crate::ui::{self, p};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Image, Rect, Sense, Stroke, StrokeKind, TextureHandle};
 use std::time::Duration;
@@ -16,6 +20,8 @@ pub struct Shown {
     pub setup: Setup,
     pub signal: Option<Signal>,
     pub sync: Sync,
+    pub modes: Vec<Mode>,
+    pub own: Vec<Custom>,
 }
 
 impl Shown {
@@ -32,7 +38,6 @@ impl Shown {
 struct Edit {
     setup: Setup,
     signal: Option<Signal>,
-    modes: Vec<Mode>,
     allowed: Vec<Signal>,
 }
 
@@ -56,6 +61,8 @@ struct Look {
     level: usize,
     angle: f32,
     paused: bool,
+    logo: Option<Option<Logo>>,
+    stage: Option<(usize, Stage)>,
     big: Option<TextureHandle>,
     small: Vec<TextureHandle>,
 }
@@ -64,6 +71,8 @@ struct Look {
 pub struct Desk {
     pub shown: Vec<Shown>,
     pick: usize,
+    pub maker: Option<Maker>,
+    pub film: Option<Film>,
     edit: Option<Edit>,
     plan: Option<Plan>,
     place: usize,
@@ -84,6 +93,16 @@ const TASTES: [(u32, [u32; 3]); 6] = [
 const MAIN: Text = ("(основной)", "(primary)");
 const LEVELS: [Text; 3] = [("Производительность", "Performance"), ("Баланс", "Balanced"), ("Качество", "Quality")];
 
+fn modes_of(out: &Output, id: u32) -> Vec<Mode> {
+    desktop::merged(desktop::modes(&out.gdi), |a, b| {
+        let real = |m: Mode| custom::native_rate(id, (m.width, m.height), m.hz);
+        match (real(a), real(b)) {
+            (Some(a), Some(b)) => a == b && a % 1000 != 0,
+            _ => !matches!(a.hz, 24 | 30 | 48 | 60 | 120 | 240),
+        }
+    })
+}
+
 fn taste_now() -> Res<Taste> {
     let s = crate::nvapi::Session::open()?;
     let all = settings::read_all(&s, Target::Global.find(&s)?)?;
@@ -100,7 +119,10 @@ impl Desk {
         let shown = |out: Output| {
             let id = display::display_id(&out.gdi).ok()?;
             let setup = desktop::setup(&out.gdi).ok()?;
-            Some(Shown { id, setup, signal: signal::read(id).ok(), sync: signal::sync(id), out })
+            let modes = modes_of(&out, id);
+            let setup = Setup { mode: desktop::listed(setup.mode, &modes), ..setup };
+            let own = custom::list(id).unwrap_or_default();
+            Some(Shown { id, setup, signal: signal::read(id).ok(), sync: signal::sync(id), modes, own, out })
         };
         self.shown = display::outputs().into_iter().filter_map(shown).collect();
         self.select(self.pick.min(self.shown.len().saturating_sub(1)));
@@ -113,9 +135,21 @@ impl Desk {
         self.edit = self.shown.get(i).map(|s| Edit {
             setup: s.setup,
             signal: s.signal,
-            modes: desktop::modes(&s.out.gdi),
+
             allowed: signal::supported(s.id),
         });
+    }
+
+    pub fn chosen(&self) -> Option<&Shown> {
+        self.shown.get(self.pick)
+    }
+
+    pub fn prefer(&mut self, (width, height): (u32, u32), hz: u32) {
+        let Some(s) = self.shown.get(self.pick) else { return };
+        let same = s.modes.iter().filter(|m| (m.width, m.height) == (width, height));
+        if let (Some(m), Some(e)) = (same.min_by_key(|m| m.hz.abs_diff(hz)), &mut self.edit) {
+            e.setup.mode = *m;
+        }
     }
 
     pub fn can_sync(&self) -> bool {
@@ -134,6 +168,10 @@ impl Desk {
                 self.hdcp = signal::hdcp().ok();
             }
             Page::Audio => self.audio = signal::audio(),
+            Page::VideoColor | Page::VideoImage => {
+                self.look();
+                self.open_film(self.film.as_ref().map_or(0, |f| f.pick));
+            }
             Page::Preview => {
                 self.look.now = taste_now().ok();
                 self.look.pick = self.look.now;
@@ -149,6 +187,7 @@ impl Desk {
             Page::Gsync => self.gsync.is_some_and(|(a, b)| a != b),
             Page::Resolution | Page::Rotate => !self.changes().is_empty(),
             Page::Multi => self.plan.as_ref().is_some_and(|p| p.old != p.new),
+            Page::VideoColor | Page::VideoImage => self.film.as_ref().is_some_and(Film::dirty),
             _ => false,
         }
     }
@@ -187,6 +226,7 @@ impl Desk {
                 }
             }
             Page::Resolution | Page::Rotate => return Ok(self.changes()),
+            Page::VideoColor | Page::VideoImage => self.film.iter_mut().for_each(Film::keep),
             Page::Multi => {
                 if let Some(p) = &self.plan {
                     let new = p.layout.arranged(&p.new);
@@ -200,7 +240,7 @@ impl Desk {
     }
 }
 
-fn row<R>(ui: &mut egui::Ui, name: Text, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub fn row<R>(ui: &mut egui::Ui, name: Text, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(vec2(210.0, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(210.0);
@@ -211,7 +251,7 @@ fn row<R>(ui: &mut egui::Ui, name: Text, add: impl FnOnce(&mut egui::Ui) -> R) -
     .inner
 }
 
-fn scroll<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub fn scroll<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
@@ -242,6 +282,7 @@ impl App {
     }
 
     pub fn page_resolution(&mut self, ui: &mut egui::Ui) {
+        let mut customize = false;
         scroll(ui, |ui| {
             self.displays(ui, crate::pages::PICK_DISPLAY);
             let (Some(s), Some(e)) = (self.desk.shown.get(self.desk.pick), &mut self.desk.edit) else { return };
@@ -249,14 +290,22 @@ impl App {
             ui::card(ui, |ui| {
                 let w = (ui.available_width() - 218.0).clamp(200.0, 340.0);
                 row(ui, ("Разъем:", "Connector:"), |ui| ui.label(desktop::link(&s.out)));
-                let best = e.modes.iter().max_by_key(|m| (m.width * m.height, m.hz)).copied();
-                let mut sizes: Vec<(u32, u32)> = e.modes.iter().map(|m| (m.width, m.height)).collect();
+                let own = |size: (u32, u32)| s.own.iter().any(|c| c.size() == size);
+                let real = s.modes.iter().filter(|m| !own((m.width, m.height)));
+                let best = real.max_by_key(|m| (m.width * m.height, m.hz)).copied();
+                let mut sizes: Vec<(u32, u32)> = s.modes.iter().map(|m| (m.width, m.height)).collect();
                 sizes.dedup();
+                sizes.sort_by_key(|&size| !own(size));
                 let sizes: Vec<_> = sizes
                     .into_iter()
                     .map(|(w, h)| {
-                        let own = best.is_some_and(|b| (b.width, b.height) == (w, h));
-                        let mark = if own { t((" (собственное)", " (native)")) } else { "" };
+                        let mark = if best.is_some_and(|b| (b.width, b.height) == (w, h)) {
+                            t((" (собственное)", " (native)"))
+                        } else if own((w, h)) {
+                            t((" (пользовательское)", " (custom)"))
+                        } else {
+                            ""
+                        };
                         ((w, h), format!("{w} x {h}{mark}"))
                     })
                     .collect();
@@ -265,13 +314,13 @@ impl App {
                     ui::choose(ui, w, (now.width, now.height), &sizes)
                 });
                 if let Some((width, height)) = picked {
-                    let same = e.modes.iter().filter(|m| (m.width, m.height) == (width, height));
+                    let same = s.modes.iter().filter(|m| (m.width, m.height) == (width, height));
                     if let Some(m) = same.min_by_key(|m| (m.hz.abs_diff(now.hz), u32::MAX - m.hz)) {
                         e.setup.mode = *m;
                     }
                 }
                 let now = e.setup.mode;
-                let rates: Vec<_> = e
+                let rates: Vec<_> = s
                     .modes
                     .iter()
                     .filter(|m| (m.width, m.height) == (now.width, now.height))
@@ -280,6 +329,7 @@ impl App {
                 if let Some(hz) = row(ui, ("Частота обновления:", "Refresh rate:"), |ui| ui::choose(ui, w, now.hz, &rates)) {
                     e.setup.mode.hz = hz;
                 }
+                row(ui, ("", ""), |ui| customize = ui::plain(ui, t(("Настройка...", "Customize..."))).clicked());
             });
             ui.add_space(8.0);
             ui::step(ui, t(("3. Применить следующие параметры цвета:", "3. Apply the following color settings:")));
@@ -340,6 +390,9 @@ impl App {
                 });
             });
         });
+        if customize {
+            self.desk.maker = self.desk.chosen().map(|s| Maker::new(s.id));
+        }
     }
 
     pub fn page_rotate(&mut self, ui: &mut egui::Ui) {
@@ -566,44 +619,11 @@ impl App {
         }
     }
 
-    pub fn page_video(&mut self, ui: &mut egui::Ui) {
-        const APP: &str = r"C:\Program Files\NVIDIA Corporation\NVIDIA App\CEF\NVIDIA App.exe";
-        let color = self.page == Page::VideoColor;
-        scroll(ui, |ui| {
-            let (title, text) = if color {
-                (
-                    ("Цвет видео драйвер менять не даёт.", "The driver does not let this program change video color."),
-                    (
-                        "Публичного вызова для этого нет. Яркость и насыщенность видео меняются в самом плеере.",
-                        "There is no public call for it. Change the brightness and saturation in the video player itself.",
-                    ),
-                )
-            } else {
-                (
-                    (
-                        "Обработку видео драйвер менять не даёт.",
-                        "The driver does not let this program change video enhancement.",
-                    ),
-                    (
-                        "Публичного вызова для этого нет. Настройки видео ищите в NVIDIA App.",
-                        "There is no public call for it. Look for the video settings in the NVIDIA App.",
-                    ),
-                )
-            };
-            ui::fact(ui, ui::VIDEO, p().muted, t(title), t(text));
-            ui.add_space(4.0);
-            if !color
-                && std::path::Path::new(APP).exists()
-                && ui::plain(ui, t(("Открыть NVIDIA App", "Open the NVIDIA App"))).clicked()
-            {
-                let _ = std::process::Command::new(APP).spawn();
-            }
-        });
-    }
-
     pub fn page_preview(&mut self, ui: &mut egui::Ui) {
-        const BIG: (usize, usize) = (480, 186);
-        const SMALL: (usize, usize) = (132, 78);
+        const BIG: (usize, usize) = (640, 300);
+        const SMALL: (usize, usize) = (66, 45);
+        const ZOOM: f32 = 3.2;
+        const AIM: (f32, f32) = (-0.18, 0.02);
         let mut jump = false;
         let look = &mut self.desk.look;
         let fine = match look.pick {
@@ -611,33 +631,40 @@ impl App {
             Some(Taste::App) => 1,
             _ => 2,
         };
+        let logo = look.logo.get_or_insert_with(logo::load).as_ref();
         if look.small.is_empty() {
-            look.small = [1, 3]
-                .map(|n| {
-                    let image = scene::cube(SMALL.0, SMALL.1, 0.62, n, 3.4, (0.42, 0.30));
-                    ui.ctx().load_texture(format!("small{n}"), image, egui::TextureOptions::NEAREST)
-                })
-                .to_vec();
+            let draw = |n: usize| match logo {
+                Some(logo) => Stage::new(logo, SMALL, n, ZOOM, AIM).draw(logo, 0.5),
+                None => scene::cube(SMALL.0, SMALL.1, 0.62, n, 3.4, (0.42, 0.30)),
+            };
+            let load = |n: usize| ui.ctx().load_texture(format!("small{n}"), draw(n), egui::TextureOptions::NEAREST);
+            look.small = [1, 4].map(load).to_vec();
+        }
+        let same = look.stage.as_ref().is_some_and(|s| s.0 == fine);
+        if !same && let Some(logo) = logo {
+            look.stage = Some((fine, Stage::new(logo, BIG, fine, 1.0, (0.0, 0.0))));
         }
         let id = egui::Id::unique("fine");
         let drawn = ui.data(|d| d.get_temp::<usize>(id));
         if !look.paused || look.big.is_none() || drawn != Some(fine) {
             if !look.paused {
-                look.angle += ui.input(|i| i.stable_dt).min(0.1) * 0.55;
-                ui.ctx().request_repaint_after(Duration::from_millis(33));
+                look.angle += ui.input(|i| i.stable_dt).min(0.1) * 0.9;
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
-            let image = scene::cube(BIG.0, BIG.1, look.angle, fine, 1.0, (0.0, 0.0));
+            let image = match (logo, &look.stage) {
+                (Some(logo), Some((_, stage))) => stage.draw(logo, look.angle),
+                _ => scene::cube(BIG.0, BIG.1, look.angle, fine, 1.0, (0.0, 0.0)),
+            };
             look.big = Some(ui.ctx().load_texture("big", image, egui::TextureOptions::LINEAR));
             ui.data_mut(|d| d.insert_temp(id, fine));
-        }
-        scroll(ui, |ui| {
+        }        scroll(ui, |ui| {
             ui::card(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(SMALL.0 as f32);
+                        ui.set_width(SMALL.0 as f32 * 2.0);
                         for (i, name) in [("Производительность:", "Performance:"), ("Качество:", "Quality:")].into_iter().enumerate() {
-                            ui.label(t(name));
-                            let size = vec2(SMALL.0 as f32, SMALL.1 as f32);
+                            ui.add(egui::Label::new(t(name)).extend());
+                            let size = vec2(SMALL.0 as f32, SMALL.1 as f32) * 2.0;
                             ui.add(Image::new((look.small[i].id(), size)).corner_radius(8));
                         }
                         ui.add_space(2.0);
@@ -650,7 +677,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.label(t(("Просмотр:", "Preview:")));
                         if let Some(big) = &look.big {
-                            let w = ui.available_width().min(760.0);
+                            let w = ui.available_width().min(BIG.0 as f32);
                             ui.add(Image::new((big.id(), vec2(w, w * BIG.1 as f32 / BIG.0 as f32))).corner_radius(10));
                         }
                     });
