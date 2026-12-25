@@ -88,6 +88,7 @@ pub struct Output {
     pub name: String,
     pub path: String,
     pub link: i32,
+    pub edid: (u16, u16),
 }
 
 fn text(w: &[u16]) -> String {
@@ -140,7 +141,13 @@ pub fn outputs() -> Vec<Output> {
                 let short = gdi.trim_start_matches("\\\\.\\").to_string();
                 let friendly = text(&t.monitorFriendlyDeviceName);
                 let name = if friendly.is_empty() { short } else { format!("{friendly} ({short})") };
-                out.push(Output { gdi, name, path: text(&t.monitorDevicePath), link: t.outputTechnology });
+                out.push(Output {
+                    gdi,
+                    name,
+                    path: text(&t.monitorDevicePath),
+                    link: t.outputTechnology,
+                    edid: (t.edidManufactureId, t.edidProductCodeId),
+                });
             }
         }
     }

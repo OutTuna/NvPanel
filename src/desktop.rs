@@ -56,6 +56,22 @@ pub fn modes(gdi: &str) -> Vec<Mode> {
     out
 }
 
+pub fn merged(modes: Vec<Mode>, same: impl Fn(Mode, Mode) -> bool) -> Vec<Mode> {
+    let mut out: Vec<Mode> = Vec::new();
+    for m in modes {
+        let twin = out.last().is_some_and(|up| *up == Mode { hz: m.hz + 1, ..m } && same(*up, m));
+        if !twin {
+            out.push(m);
+        }
+    }
+    out
+}
+
+pub fn listed(m: Mode, modes: &[Mode]) -> Mode {
+    let up = Mode { hz: m.hz + 1, ..m };
+    if !modes.contains(&m) && modes.contains(&up) { up } else { m }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum How {
     Check,
